@@ -471,30 +471,43 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
+    def _apply_smear(self, x, x_pre_smear=None):
+        """Mix each normalized token embedding with the previous token's."""
+        if x_pre_smear is None and x.size(1) <= 1:
+            return x
+        cur = x if x_pre_smear is not None else x[:, 1:]
+        prev = torch.cat([x_pre_smear, x[:, :-1]], dim=1) if x_pre_smear is not None else x[:, :-1]
+        smeared = cur + self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(cur[:, :, :24])) * prev
+        return smeared if x_pre_smear is not None else torch.cat([x[:, :1], smeared], dim=1)
+
     def _forward_embeddings(self, x, idx, cos_sin, kv_cache=None, *, prefix_tokens=0,
-                            suffix_tokens=0, activation_checkpointing=False):
+                            suffix_tokens=0, activation_checkpointing=False, T0=None):
         """Run the shared trunk; only idx positions receive token value embeddings."""
         T = x.size(1)
+        if kv_cache is not None:
+            pos = kv_cache.get_pos() if T0 is None else T0
+            kv_capacity = min(kv_cache.max_seq_len, kv_cache.k_cache.size(2))
+            assert pos + T <= kv_capacity, (
+                f"Sequence length grew beyond KV cache capacity: {pos + T} > {kv_capacity}"
+            )
+            assert pos + T <= self.cos.size(1), (
+                f"Sequence length grew beyond the rotary embeddings cache: {pos + T} > {self.cos.size(1)}"
+            )
         x = norm(x)
 
         # Smear: mix previous token's embedding into current position (cheap bigram info)
         if kv_cache is None:
-            # Training / naive generate: full sequence available, use fast slice
-            assert T > 1, "Training forward pass should have T > 1"
-            gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
-            x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
+            # Training requires T > 1 so smear parameters stay in the backward graph;
+            # inference-only 1-token forwards (e.g. GPT.generate([bos])) have no prior token.
+            if torch.is_grad_enabled():
+                assert T > 1, "Training forward pass should have T > 1"
+            x = self._apply_smear(x)
         else:
-            # KV cache inference: read prev embedding from cache, store current for next step
+            # KV cache inference: read prev embedding from cache, store current after smear succeeds
             x_pre_smear = kv_cache.prev_embedding
-            kv_cache.prev_embedding = x[:, -1:, :]
-            if T > 1:
-                # Prefill: apply smear to positions 1+, same as training
-                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
-                x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
-            elif x_pre_smear is not None:
-                # Decode: single token, use cached prev embedding
-                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, :, :24]))
-                x = x + gate * x_pre_smear
+            next_prev_embedding = x[:, -1:, :]
+            x = self._apply_smear(x, x_pre_smear)
+            kv_cache.prev_embedding = next_prev_embedding
 
         # Forward the trunk of the Transformer
         x0 = x  # save initial normalized embedding for x0 residual
@@ -532,15 +545,17 @@ class GPT(nn.Module):
         B, T = idx.size()
 
         # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
-        assert T <= self.cos.size(1), f"Sequence length grew beyond the rotary embeddings cache: {T} > {self.cos.size(1)}"
+        T0 = 0 if kv_cache is None else kv_cache.get_pos()
+        assert T0 + T <= self.cos.size(1), f"Sequence length grew beyond the rotary embeddings cache: {T0 + T} > {self.cos.size(1)}"
+        if kv_cache is not None:
+            kv_capacity = min(kv_cache.max_seq_len, kv_cache.k_cache.size(2))
+            assert T0 + T <= kv_capacity, f"Sequence length grew beyond KV cache capacity: {T0 + T} > {kv_capacity}"
         assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
         assert self.cos.dtype == COMPUTE_DTYPE, f"Rotary embeddings must be in {COMPUTE_DTYPE}, got {self.cos.dtype}"
-        # if kv cache exists, we need to offset the rotary embeddings to the current position in the cache
-        T0 = 0 if kv_cache is None else kv_cache.get_pos()
         cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T]
 
         x = self.transformer.wte(idx).to(COMPUTE_DTYPE)
-        x = self._forward_embeddings(x, idx, cos_sin, kv_cache)
+        x = self._forward_embeddings(x, idx, cos_sin, kv_cache, T0=T0)
         logits = self._compute_logits(x)
 
         if targets is not None:

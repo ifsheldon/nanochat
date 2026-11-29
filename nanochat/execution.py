@@ -21,9 +21,12 @@ Overall this sandbox is good for evaluation of generated code and protects again
 accidental destructive behavior, but it is not safe against malicious adversarial code.
 """
 
+import os
+import secrets
 import subprocess
 import sys
 import tempfile
+import textwrap
 from dataclasses import dataclass
 from typing import Optional
 
@@ -50,13 +53,19 @@ maximum_memory_bytes = {maximum_memory_bytes}
 if maximum_memory_bytes is not None and sys.platform != "darwin":
     # (the resource limit calls seem to fail on macOS, skip them there)
     import resource
-    resource.setrlimit(resource.RLIMIT_AS, (maximum_memory_bytes, maximum_memory_bytes))
-    resource.setrlimit(resource.RLIMIT_DATA, (maximum_memory_bytes, maximum_memory_bytes))
-    resource.setrlimit(resource.RLIMIT_STACK, (maximum_memory_bytes, maximum_memory_bytes))
+    def _clamp_limit(cap, current):
+        return cap if current == resource.RLIM_INFINITY else min(cap, current)
+    for _limit in (resource.RLIMIT_AS, resource.RLIMIT_DATA, resource.RLIMIT_STACK):
+        _cur_soft, _cur_hard = resource.getrlimit(_limit)
+        _new_hard = _clamp_limit(maximum_memory_bytes, _cur_hard)
+        _new_soft = _clamp_limit(_new_hard, _cur_soft)
+        resource.setrlimit(_limit, (_new_soft, _new_hard))
 faulthandler.disable()
 builtins.exit = None
 builtins.quit = None
 builtins.help = None
+sys.exit = None
+os._exit = None
 os.environ["OMP_NUM_THREADS"] = "1"
 for name in ("kill", "system", "putenv", "remove", "removedirs", "rmdir", "fchdir",
              "setuid", "fork", "forkpty", "killpg", "rename", "renames", "truncate",
@@ -69,6 +78,36 @@ subprocess.Popen = None
 for name in ("ipdb", "joblib", "resource", "psutil", "tkinter"):
     sys.modules[name] = None
 """
+
+_RUNNER_TEMPLATE = """\
+def _nanochat_exec(code, status_fd, guard_nonce, check_nonce):
+    import os
+    _os_write = os.write
+    _os_close = os.close
+    try:
+{indented_guard}
+        _os_write(status_fd, guard_nonce.encode("ascii") + b"\\n")
+        exec(compile(code, "<llm>", "exec"), {{"__name__": "__main__"}})
+        _os_write(status_fd, check_nonce.encode("ascii") + b"\\n")
+    finally:
+        try:
+            _os_close(status_fd)
+        except OSError:
+            pass
+
+_nanochat_exec({code!r}, {status_fd}, {guard_nonce!r}, {check_nonce!r})
+"""
+
+
+def _read_all_fd(fd: int) -> bytes:
+    """Read all bytes from a pipe file descriptor until EOF."""
+    chunks = []
+    while True:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def execute_code(
@@ -95,40 +134,85 @@ def execute_code(
         'hello world\\n'
     """
     # the guard runs first, then the untrusted code (with fresh globals, as a repr'd literal)
+    guard_nonce = secrets.token_hex(16)
+    check_nonce = secrets.token_hex(16)
     guard = GUARD.format(maximum_memory_bytes=maximum_memory_bytes)
-    program = guard + f"\nexec(compile({code!r}, '<llm>', 'exec'), {{'__name__': '__main__'}})\n"
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        try:
-            process = subprocess.run(
+    read_fd, write_fd = os.pipe()
+    write_fd_open = True
+    try:
+        program = _RUNNER_TEMPLATE.format(
+            indented_guard=textwrap.indent(guard.strip("\n"), "        "),
+            code=code,
+            status_fd=write_fd,
+            guard_nonce=guard_nonce,
+            check_nonce=check_nonce,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with subprocess.Popen(
                 [sys.executable, "-c", program],
                 cwd=tmpdir, # writes land in the tempdir, deleted afterwards
                 env={"PATH": "/usr/bin:/bin"}, # scrub the environment
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired:
-            # subprocess.run kills the child process on timeout
-            return ExecutionResult(
-                success=False,
-                stdout="",
-                stderr="",
-                error="Execution timed out (process killed)",
-                timeout=True,
-            )
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                pass_fds=(write_fd,),
+            ) as process:
+                os.close(write_fd)
+                write_fd_open = False
+                try:
+                    stdout_bytes, stderr_bytes = process.communicate(timeout=timeout)
+                    timed_out = False
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    stdout_bytes, stderr_bytes = process.communicate()
+                    timed_out = True
+                except BaseException:
+                    process.kill()
+                    process.wait()
+                    raise
+        status_bytes = _read_all_fd(read_fd)
+    finally:
+        if write_fd_open:
+            os.close(write_fd)
+        os.close(read_fd)
 
-    success = process.returncode == 0
-    stderr = process.stderr
-    # the last line of the traceback identifies the exception, e.g. "TypeError: ..."
-    error = None if success else (stderr.strip().splitlines() or ["Execution failed"])[-1]
+    stdout = (stdout_bytes or b"").decode("utf-8", errors="replace")
+    stderr = (stderr_bytes or b"").decode("utf-8", errors="replace")
+    status_lines = status_bytes.decode("ascii", errors="replace").splitlines()
+    guard_ok = guard_nonce in status_lines
+    check_ok = guard_ok and (check_nonce in status_lines)
+
+    if not guard_ok:
+        if timed_out:
+            raise RuntimeError(f"Sandbox guard setup timed out after {timeout}s")
+        detail = stderr.strip().splitlines()[-1] if stderr.strip() else f"returncode={process.returncode}"
+        raise RuntimeError(f"Sandbox guard setup failed: {detail}")
+
+    if timed_out:
+        return ExecutionResult(
+            success=False,
+            stdout=stdout,
+            stderr=stderr,
+            error="Execution timed out (process killed)",
+            timeout=True,
+        )
+
+    success = check_ok and process.returncode == 0
+    if success:
+        error = None
+    elif stderr.strip():
+        # the last line of the traceback identifies the exception, e.g. "TypeError: ..."
+        error = stderr.strip().splitlines()[-1]
+    elif not check_ok:
+        error = "Execution exited before completion"
+    else:
+        error = "Execution failed"
     memory_exceeded = "MemoryError" in stderr
-    result = ExecutionResult(
+    return ExecutionResult(
         success=success,
-        stdout=process.stdout,
+        stdout=stdout,
         stderr=stderr,
         error=error,
         memory_exceeded=memory_exceeded,
     )
-    return result

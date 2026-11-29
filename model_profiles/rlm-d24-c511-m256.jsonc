@@ -1,0 +1,15 @@
+{
+  // Same d24 backbone as rlm-d24-c511-m128.jsonc.
+  "n_layer": 24,
+  "n_embd": 1536,
+  "n_head": 12,
+  "n_kv_head": 12,
+
+  // With --cycles 4, each episode has 2044 text tokens and 2048 supervised predictions.
+  "text_length": 511,
+  // Recurrent compression ratio = (256 incoming memory + 1 EOM + 511 text) / 256 outgoing memory = 3.
+  "memory_tokens": 256,
+
+  // Maximum sequence length including outgoing memory = 511 + 1 + 2 * 256 = 1024.
+  "eom_tokens": 1
+}

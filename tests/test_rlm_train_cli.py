@@ -1023,3 +1023,26 @@ def test_main_worker_failure_writes_owned_diagnostics_and_coordinator_status(tmp
     else:
         assert shared == {"status": "coordinator-owned"}
         assert not (attempt / "result.json").exists()
+
+
+@pytest.mark.parametrize("initial_limit,expected_min", [(8, 16), (64, 64)])
+def test_compiled_pretraining_raises_recompile_limit_without_shrinking_larger_settings(
+    training_environment, tmp_path, monkeypatch, initial_limit, expected_min,
+):
+    observed = []
+    compile_calls = []
+
+    def fake_compile(fn, **kwargs):
+        observed.append(torch._dynamo.config.recompile_limit)
+        compile_calls.append(kwargs)
+        return fn
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    with torch._dynamo.config.patch(recompile_limit=initial_limit):
+        run_attempt(arguments(
+            monkeypatch, tmp_path / f"compiled-{initial_limit}",
+            "--compile", "--num-iterations", "1",
+        ), "compiled")
+        assert observed == [expected_min]
+        assert torch._dynamo.config.recompile_limit == expected_min
+    assert compile_calls == [{"dynamic": False}]

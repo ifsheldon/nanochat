@@ -433,7 +433,11 @@ def run(args, attempt, runtime=None):
         worker_state = None if metadata is None else resume_worker_state(metadata, runtime.rank, runtime.world_size)
         if worker_state is not None:
             restore_rng(worker_state["rng_state"], device)
-        forward_cycle = torch.compile(model.forward_cycle, dynamic=False) if args.compile else model.forward_cycle
+        if args.compile:
+            torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 16)
+            forward_cycle = torch.compile(model.forward_cycle, dynamic=False)
+        else:
+            forward_cycle = model.forward_cycle
         loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
             tokenizer, args.device_batch_size, args.cycles * profile.text_length,
             split="train", device=device.type,

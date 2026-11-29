@@ -190,6 +190,7 @@ class RecurrentGPT(GPT):
         positions = x.size(1)
         if positions > kv_cache.max_seq_len:
             raise ValueError("KVCache capacity is smaller than the RLM cycle prefill")
+        kv_cache.rlm_max_positions = prefix_tokens + 1 + self.config.text_length
 
         cos_sin = self.cos[:, :positions], self.sin[:, :positions]
         hidden = self._forward_embeddings(
@@ -207,7 +208,9 @@ class RecurrentGPT(GPT):
         if token_ids.device != self.get_device():
             raise ValueError("RLM token_ids and model must be on the same device")
         pos = kv_cache.get_pos()
-        max_positions = self.config.memory_tokens + 1 + self.config.text_length
+        max_positions = getattr(kv_cache, "rlm_max_positions", None)
+        if max_positions is None:
+            max_positions = self.config.memory_tokens + 1 + self.config.text_length
         if pos >= kv_cache.max_seq_len or pos >= max_positions:
             raise ValueError("KVCache has no remaining intra-cycle capacity")
 

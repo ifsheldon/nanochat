@@ -134,6 +134,35 @@ def test_intra_cycle_kv_cache_reset_prevents_stale_leakage():
     torch.testing.assert_close(step2, ref_two[:, 2], atol=1e-5, rtol=1e-5)
 
 
+def test_decode_token_enforces_cycle_zero_and_recurrent_capacities():
+    torch.manual_seed(17)
+    model = RecurrentGPT(RLMConfig(
+        sequence_len=9, text_length=4, memory_tokens=2, vocab_size=32,
+        n_layer=2, n_head=2, n_kv_head=2, n_embd=24, window_pattern="L",
+    ))
+    model.init_weights()
+    cfg = model.config
+    cache = KVCache(
+        batch_size=1, num_heads=cfg.n_kv_head, seq_len=cfg.memory_tokens + 1 + cfg.text_length,
+        head_dim=cfg.n_embd // cfg.n_head, num_layers=cfg.n_layer,
+        device=model.get_device(), dtype=model.cos.dtype,
+    )
+
+    # Cycle 0 (memory=None): capacity is 1 + text_length = 5 positions.
+    model.prefill_cycle(torch.tensor([[1, 2, 3]]), memory=None, kv_cache=cache)
+    model.decode_token(torch.tensor([[4]]), kv_cache=cache)
+    with pytest.raises(ValueError, match="no remaining intra-cycle capacity"):
+        model.decode_token(torch.tensor([[5]]), kv_cache=cache)
+
+    # Recurrent cycle (memory provided): capacity expands to memory_tokens + 1 + text_length = 7.
+    memory = model.forward_cycle(torch.tensor([[1, 2, 3, 4]]), memory=None, write_memory=True).memory
+    cache.reset()
+    model.prefill_cycle(torch.tensor([[5, 6, 7]]), memory=memory, kv_cache=cache)
+    model.decode_token(torch.tensor([[8]]), kv_cache=cache)
+    with pytest.raises(ValueError, match="no remaining intra-cycle capacity"):
+        model.decode_token(torch.tensor([[9]]), kv_cache=cache)
+
+
 def test_rlm_engine_injects_calculator_output_across_chunk_rollover():
     tokenizer = ToyChatTokenizer()
     py_start = tokenizer.encode_special("<|python_start|>")

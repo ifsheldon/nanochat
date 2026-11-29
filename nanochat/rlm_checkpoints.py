@@ -194,8 +194,8 @@ class _Retirement:
             raise CheckpointRetentionError("Unsupported retirement journal version")
         if type(value["published_step"]) is not int or not 0 <= value["published_step"] <= published_step:
             raise CheckpointRetentionError("Retirement journal published_step is newer than the requested retirement")
-        if type(value["keep_last"]) is not int or value["keep_last"] != keep_last:
-            raise CheckpointRetentionError("Retirement journal keep_last differs from the requested retirement")
+        if type(value["keep_last"]) is not int or value["keep_last"] <= 0:
+            raise CheckpointRetentionError("Retirement journal keep_last must be a positive integer")
         retained = value["retained_steps"]
         if not isinstance(retained, list) or not retained or any(type(step) is not int or step < 0 for step in retained):
             raise CheckpointRetentionError("Retirement journal must identify retained checkpoint steps")
@@ -204,9 +204,9 @@ class _Retirement:
             raise CheckpointRetentionError("Retirement journal must identify retired checkpoints")
         retired = tuple(_Checkpoint.from_dict(directory, record) for record in records)
         steps = [checkpoint.step for checkpoint in retired] + retained
-        if steps != sorted(set(steps)) or len(retained) != keep_last or retained[-1] != value["published_step"]:
+        if steps != sorted(set(steps)) or len(retained) != value["keep_last"] or retained[-1] != value["published_step"]:
             raise CheckpointRetentionError("Retirement journal must preserve exactly the newest requested checkpoint steps")
-        return cls(value["published_step"], keep_last, tuple(retained), retired), journal
+        return cls(value["published_step"], value["keep_last"], tuple(retained), retired), journal
 
     def publish(self, directory_fd, directory):
         path = directory / ".retention.json"
@@ -306,7 +306,7 @@ def prune_checkpoints(checkpoint_dir: Path, keep_last: int, published_step: int)
             raise CheckpointRetentionError("Retirement journal changed before completion")
         os.unlink(journal.path.name, dir_fd=directory_fd)
         os.fsync(directory_fd)
-        if plan.published_step != published_step:
+        if plan.published_step != published_step or plan.keep_last != keep_last:
             # The previous save warned and continued. Finish its exact journal
             # before planning a new retirement for the newer published update.
             remaining = prune_checkpoints(checkpoint_dir, keep_last, published_step)

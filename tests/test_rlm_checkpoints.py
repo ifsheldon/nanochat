@@ -610,3 +610,32 @@ def test_numbered_publication_journal_cannot_redirect_or_expand_recovery(tmp_pat
         recover_numbered_checkpoint(directory)
     assert snapshot(directory) == before
     assert checkpoint_is_complete(directory, 1, load_optimizer=True)
+
+
+@pytest.mark.parametrize("old_keep,new_keep,expected_retained", [
+    (2, 1, (3,)),
+    (1, 2, (3,)),
+])
+def test_interrupted_retention_resumes_when_keep_last_changes(tmp_path, monkeypatch, old_keep, new_keep, expected_retained):
+    directory = tmp_path / "checkpoints"
+    for step in (1, 2, 3):
+        publish(directory, step)
+    original_unlink = os.unlink
+
+    def interrupt_after_journal(path, **kwargs):
+        raise OSError("stop during retirement")
+
+    monkeypatch.setattr(os, "unlink", interrupt_after_journal)
+    with pytest.raises(CheckpointRetentionError):
+        prune_checkpoints(directory, old_keep, 3)
+    monkeypatch.setattr(os, "unlink", original_unlink)
+
+    result = prune_checkpoints(directory, new_keep, 3)
+    assert result.retained_steps == expected_retained
+    for step in expected_retained:
+        assert checkpoint_is_complete(directory, step, load_optimizer=True)
+    assert not (directory / ".retention.json").exists()
+
+    publish(directory, 4)
+    follow_up = prune_checkpoints(directory, new_keep, 4)
+    assert follow_up.retained_steps == ((4,) if new_keep == 1 else (3, 4))

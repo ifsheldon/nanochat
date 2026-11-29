@@ -23,6 +23,31 @@ from tasks.arc import ARC
 from tasks.gsm8k import GSM8K
 
 # -----------------------------------------------------------------------------
+# Distributed result aggregation with rank-error propagation
+
+def _aggregate_ddp_counts(ddp, ddp_rank, ddp_world_size, device, num_passed, total, local_error):
+    """Propagate worker errors across ranks before entering score all-reduce."""
+    if ddp:
+        error_info = None if local_error is None else (ddp_rank, type(local_error).__name__, str(local_error))
+        gathered_errors = [None] * ddp_world_size
+        dist.all_gather_object(gathered_errors, error_info)
+        failures = [err for err in gathered_errors if err is not None]
+        if failures:
+            if local_error is not None:
+                raise local_error
+            failed_rank, exc_name, exc_msg = failures[0]
+            raise RuntimeError(f"Distributed evaluation aborted: rank {failed_rank} raised {exc_name}: {exc_msg}")
+        num_passed_tensor = torch.tensor([num_passed], dtype=torch.long, device=device)
+        total_tensor = torch.tensor([total], dtype=torch.long, device=device)
+        dist.all_reduce(num_passed_tensor, op=dist.ReduceOp.SUM)
+        dist.all_reduce(total_tensor, op=dist.ReduceOp.SUM)
+        num_passed = num_passed_tensor.item()
+        total = total_tensor.item()
+    elif local_error is not None:
+        raise local_error
+    return num_passed, total
+
+# -----------------------------------------------------------------------------
 # Generative evaluation loop (we go one problem at a time, sample, evaluate)
 
 def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k, max_problems=None):
@@ -34,44 +59,42 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
 
     # Run the evaluation
     num_passed, total = 0, 0
-    for i in range(ddp_rank, num_problems, ddp_world_size):
-        conversation = task_object[i]
+    local_error = None
+    try:
+        for i in range(ddp_rank, num_problems, ddp_world_size):
+            conversation = task_object[i]
 
-        # Tokenize the prompt
-        encoded_prompt = tokenizer.render_for_completion(conversation)
-        # Get the completions
-        results, _ = engine.generate_batch(
-            encoded_prompt,
-            num_samples=num_samples,
-            max_tokens=max_new_tokens,
-            temperature=temperature,
-            top_k=top_k,
-        )
-        # Decode the completions as text
-        prefix_length = len(encoded_prompt)
-        completions = [tokenizer.decode(result_tokens[prefix_length:]) for result_tokens in results]
-        # Evaluate success criteria
-        outcomes = [task_object.evaluate(conversation, completion) for completion in completions]
-        passed = any(outcomes)
+            # Tokenize the prompt
+            encoded_prompt = tokenizer.render_for_completion(conversation)
+            # Get the completions
+            results, _ = engine.generate_batch(
+                encoded_prompt,
+                num_samples=num_samples,
+                max_tokens=max_new_tokens,
+                temperature=temperature,
+                top_k=top_k,
+            )
+            # Decode the completions as text
+            prefix_length = len(encoded_prompt)
+            completions = [tokenizer.decode(result_tokens[prefix_length:]) for result_tokens in results]
+            # Evaluate success criteria
+            outcomes = [task_object.evaluate(conversation, completion) for completion in completions]
+            passed = any(outcomes)
 
-        # Keep stats
-        total += 1
-        num_passed += int(passed)
+            # Keep stats
+            total += 1
+            num_passed += int(passed)
 
-        # Logging (overwrite the same line in the console)
-        print(f"\r\033[KRank {ddp_rank} | {num_passed}/{total} ({100*num_passed/total:.2f}%)", end='', flush=True)
+            # Logging (overwrite the same line in the console)
+            print(f"\r\033[KRank {ddp_rank} | {num_passed}/{total} ({100*num_passed/total:.2f}%)", end='', flush=True)
+    except Exception as exc:
+        local_error = exc
 
     # Finish the in-place progress line with a newline before final summary
     print()
 
-    # Aggregate results across all ranks
-    if ddp:
-        num_passed_tensor = torch.tensor([num_passed], dtype=torch.long, device=device)
-        total_tensor = torch.tensor([total], dtype=torch.long, device=device)
-        dist.all_reduce(num_passed_tensor, op=dist.ReduceOp.SUM)
-        dist.all_reduce(total_tensor, op=dist.ReduceOp.SUM)
-        num_passed = num_passed_tensor.item()
-        total = total_tensor.item()
+    # Aggregate results across all ranks (aborting cleanly if any rank failed)
+    num_passed, total = _aggregate_ddp_counts(ddp, ddp_rank, ddp_world_size, device, num_passed, total, local_error)
 
     print0("=" * 50)
     print0(f"Final: {num_passed}/{total} ({100*num_passed/total:.2f}%)")
@@ -98,54 +121,52 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
     # Run the evaluation
     letter_to_id_cache = {} # many letters will repeat often, let's save the tokenizer some work
     num_passed, total = 0, 0
-    for i in range(ddp_rank, num_batches, ddp_world_size):
-        i0, i1 = i * batch_size, min((i + 1) * batch_size, num_problems)
+    local_error = None
+    try:
+        for i in range(ddp_rank, num_batches, ddp_world_size):
+            i0, i1 = i * batch_size, min((i + 1) * batch_size, num_problems)
 
-        # Prepare the batch of problems. They might all be of different length, so we pad/collate them.
-        conversations = [task_object[ii] for ii in range(i0, i1)]
-        prompt_ids = [tokenizer.render_for_completion(conversation) for conversation in conversations] # TODO: remake the way this works
-        max_length = max(len(ids) for ids in prompt_ids)
-        answer_time_positions = [len(ids) - 1 for ids in prompt_ids] # where the last token is (and the predicted answer)
-        padded_prompt_ids = [ids + [bos] * (max_length - len(ids)) for ids in prompt_ids]
-        prompt_ids = torch.tensor(padded_prompt_ids, dtype=torch.long, device=device)
+            # Prepare the batch of problems. They might all be of different length, so we pad/collate them.
+            conversations = [task_object[ii] for ii in range(i0, i1)]
+            prompt_ids = [tokenizer.render_for_completion(conversation) for conversation in conversations] # TODO: remake the way this works
+            max_length = max(len(ids) for ids in prompt_ids)
+            answer_time_positions = [len(ids) - 1 for ids in prompt_ids] # where the last token is (and the predicted answer)
+            padded_prompt_ids = [ids + [bos] * (max_length - len(ids)) for ids in prompt_ids]
+            prompt_ids = torch.tensor(padded_prompt_ids, dtype=torch.long, device=device)
 
-        # Get the logits for the whole batch of conversations in parallel (efficiency win here)
-        with torch.no_grad():
-            logits = model(prompt_ids) # (B, T, V)
+            # Get the logits for the whole batch of conversations in parallel (efficiency win here)
+            with torch.no_grad():
+                logits = model(prompt_ids) # (B, T, V)
 
-        # Focus on the available answer on just the letters corresponding to choices
-        # Note that this helps the evaluation a lot because it specifically narrows the focus to only the available letters
-        # The much harder alternative would be to just generate from the Assistant and check if it responded with the correct
-        # letter (e.g. A, B, C, D), but evaluations typically make the task easier in this way.
-        for idx, conversation in enumerate(conversations):
-            # get the token ids of all the available letters of this problem
-            letters = conversation['letters']
-            letter_ids = []
-            for letter in letters:
-                if not letter in letter_to_id_cache:
-                    encoded_letter = tokenizer.encode(letter)
-                    assert len(encoded_letter) == 1, "Each letter must be a single token"
-                    letter_to_id_cache[letter] = encoded_letter[0]
-                letter_ids.append(letter_to_id_cache[letter])
-            # focus logits just down to the answer position and the available letters of the answer
-            answer_pos = answer_time_positions[idx]
-            focus_logits = logits[idx, answer_pos, letter_ids]
-            # get the argmax letter (the predicted answer)
-            argmax_letter_id = focus_logits.argmax(dim=-1).item()
-            predicted_letter = letters[argmax_letter_id]
-            # evaluate the outcome
-            outcome = task_object.evaluate(conversation, predicted_letter)
-            num_passed += int(outcome)
-            total += 1
+            # Focus on the available answer on just the letters corresponding to choices
+            # Note that this helps the evaluation a lot because it specifically narrows the focus to only the available letters
+            # The much harder alternative would be to just generate from the Assistant and check if it responded with the correct
+            # letter (e.g. A, B, C, D), but evaluations typically make the task easier in this way.
+            for idx, conversation in enumerate(conversations):
+                # get the token ids of all the available letters of this problem
+                letters = conversation['letters']
+                letter_ids = []
+                for letter in letters:
+                    if not letter in letter_to_id_cache:
+                        encoded_letter = tokenizer.encode(letter)
+                        assert len(encoded_letter) == 1, "Each letter must be a single token"
+                        letter_to_id_cache[letter] = encoded_letter[0]
+                    letter_ids.append(letter_to_id_cache[letter])
+                # focus logits just down to the answer position and the available letters of the answer
+                answer_pos = answer_time_positions[idx]
+                focus_logits = logits[idx, answer_pos, letter_ids]
+                # get the argmax letter (the predicted answer)
+                argmax_letter_id = focus_logits.argmax(dim=-1).item()
+                predicted_letter = letters[argmax_letter_id]
+                # evaluate the outcome
+                outcome = task_object.evaluate(conversation, predicted_letter)
+                num_passed += int(outcome)
+                total += 1
+    except Exception as exc:
+        local_error = exc
 
-    # Aggregate results across all ranks
-    if ddp:
-        num_passed_tensor = torch.tensor([num_passed], dtype=torch.long, device=device)
-        total_tensor = torch.tensor([total], dtype=torch.long, device=device)
-        dist.all_reduce(num_passed_tensor, op=dist.ReduceOp.SUM)
-        dist.all_reduce(total_tensor, op=dist.ReduceOp.SUM)
-        num_passed = num_passed_tensor.item()
-        total = total_tensor.item()
+    # Aggregate results across all ranks (aborting cleanly if any rank failed)
+    num_passed, total = _aggregate_ddp_counts(ddp, ddp_rank, ddp_world_size, device, num_passed, total, local_error)
 
     average = num_passed/total
     print0(f"Final: {num_passed}/{total} ({100*average:.2f}%)")
@@ -194,47 +215,47 @@ if __name__ == "__main__":
 
     device_type = autodetect_device_type() if args.device_type == "" else args.device_type
     ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+    try:
+        model, tokenizer, meta = load_model(args.source, device, phase="eval", model_tag=args.model_tag, step=args.step)
+        engine = Engine(model, tokenizer)
 
-    model, tokenizer, meta = load_model(args.source, device, phase="eval", model_tag=args.model_tag, step=args.step)
-    engine = Engine(model, tokenizer)
+        # Get the tasks to evaluate on
+        all_tasks = ['ARC-Easy', 'ARC-Challenge', 'MMLU', 'GSM8K', 'HumanEval']
+        baseline_accuracies = {
+            'ARC-Easy': 0.25, # multiple choice 1 of 4 => 25%
+            'ARC-Challenge': 0.25, # multiple choice 1 of 4 => 25%
+            'MMLU': 0.25, # multiple choice 1 of 4 => 25%
+            'GSM8K': 0.0, # open-ended => 0%
+            'HumanEval': 0.0, # open-ended => 0%
+        }
+        task_names = all_tasks if args.task_name is None else args.task_name.split('|')
 
-    # Get the tasks to evaluate on
-    all_tasks = ['ARC-Easy', 'ARC-Challenge', 'MMLU', 'GSM8K', 'HumanEval']
-    baseline_accuracies = {
-        'ARC-Easy': 0.25, # multiple choice 1 of 4 => 25%
-        'ARC-Challenge': 0.25, # multiple choice 1 of 4 => 25%
-        'MMLU': 0.25, # multiple choice 1 of 4 => 25%
-        'GSM8K': 0.0, # open-ended => 0%
-        'HumanEval': 0.0, # open-ended => 0%
-    }
-    task_names = all_tasks if args.task_name is None else args.task_name.split('|')
+        # Run all the task evaluations sequentially
+        results = {}
+        for task_name in task_names:
+            acc = run_chat_eval(
+                task_name,
+                model, tokenizer, engine,
+                batch_size=args.batch_size,
+                num_samples=args.num_samples,
+                max_new_tokens=args.max_new_tokens,
+                temperature=args.temperature,
+                top_k=args.top_k,
+                max_problems=args.max_problems,
+            )
+            results[task_name] = acc
+            print0(f"{task_name} accuracy: {100 * acc:.2f}%")
 
-    # Run all the task evaluations sequentially
-    results = {}
-    for task_name in task_names:
-        acc = run_chat_eval(
-            task_name,
-            model, tokenizer, engine,
-            batch_size=args.batch_size,
-            num_samples=args.num_samples,
-            max_new_tokens=args.max_new_tokens,
-            temperature=args.temperature,
-            top_k=args.top_k,
-            max_problems=args.max_problems,
-        )
-        results[task_name] = acc
-        print0(f"{task_name} accuracy: {100 * acc:.2f}%")
-
-    # calculate the ChatCORE metric if we can (similar to CORE, it's the mean centered accuracy)
-    # this way, ChatCORE ranges from 0 (at random baseline) to 1 (peak performance)
-    all_tasks_were_evaluated = all(task_name in results for task_name in all_tasks)
-    if all_tasks_were_evaluated:
-        centered_mean = 0
-        for task_name, acc in results.items():
-            baseline_acc = baseline_accuracies.get(task_name, 0.0)
-            centered_acc = (acc - baseline_acc) / (1.0 - baseline_acc)
-            centered_mean += centered_acc
-        chatcore_metric = centered_mean / len(results)
-        print0(f"ChatCORE metric: {chatcore_metric:.4f}")
-
-    compute_cleanup()
+        # calculate the ChatCORE metric if we can (similar to CORE, it's the mean centered accuracy)
+        # this way, ChatCORE ranges from 0 (at random baseline) to 1 (peak performance)
+        all_tasks_were_evaluated = all(task_name in results for task_name in all_tasks)
+        if all_tasks_were_evaluated:
+            centered_mean = 0
+            for task_name, acc in results.items():
+                baseline_acc = baseline_accuracies.get(task_name, 0.0)
+                centered_acc = (acc - baseline_acc) / (1.0 - baseline_acc)
+                centered_mean += centered_acc
+            chatcore_metric = centered_mean / len(results)
+            print0(f"ChatCORE metric: {chatcore_metric:.4f}")
+    finally:
+        compute_cleanup()

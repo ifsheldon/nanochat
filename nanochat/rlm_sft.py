@@ -72,6 +72,10 @@ def sft_update(model, forward_cycle, optimizer, loader, step, *, episode_mix, lo
     device = model.get_device()
     if not episode_mix:
         raise ValueError("SFT update requires a nonempty episode mix")
+    if len({shape.cycles for shape in episode_mix}) != len(episode_mix):
+        raise ValueError("Episode mix cycle counts must be distinct")
+    if max(shape.cycles for shape in episode_mix) < 2:
+        raise ValueError("RLM SFT requires at least one multi-cycle episode (cycles >= 2) to train recurrent memory")
     loss_config.validate_cycles(shape.cycles for shape in episode_mix)
     expected = Counter({(shape.cycles, shape.batch_size): shape.microbatches for shape in episode_mix})
     accumulation = sum(expected.values())

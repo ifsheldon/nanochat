@@ -45,7 +45,8 @@ def parse_args(argv=None):
     parser.add_argument("--warmdown-ratio", type=float, default=0.5)
     parser.add_argument("--final-lr-frac", type=float, default=0.0)
     parser.add_argument("--eval-every", type=int, default=50, help="evaluate held-out loss every N updates (-1 = disable)")
-    parser.add_argument("--eval-batches", type=int, default=16, help="held-out microbatches per evaluation")
+    parser.add_argument("--eval-batches", type=int, default=None,
+                        help="held-out microbatches per evaluation (default: one complete episode-mix pattern)")
     parser.add_argument("--save-every", type=int, default=50, help="model-only checkpoint interval; the final checkpoint also saves the optimizer (-1 = final only)")
     parser.add_argument("--mmlu-epochs", type=int, default=3)
     parser.add_argument("--gsm8k-epochs", type=int, default=4)
@@ -55,6 +56,8 @@ def parse_args(argv=None):
     from nanochat.sft_dataloader import parse_episode_mix
     try:
         args.episode_mix = parse_episode_mix(args.episode_mix)
+        if max(shape.cycles for shape in args.episode_mix) < 2:
+            raise ValueError("RLM SFT requires at least one multi-cycle episode (cycles >= 2) to train recurrent memory")
         args.loss_config = SFTLossConfig.parse(
             args.loss_weighting, args.group_loss_weights, tuple(shape.cycles for shape in args.episode_mix),
         )
@@ -63,7 +66,7 @@ def parse_args(argv=None):
     del args.loss_weighting, args.group_loss_weights
     if args.num_iterations != -1 and args.num_iterations <= 0:
         parser.error("--num-iterations must be positive or -1 for one epoch")
-    if args.eval_every == 0 or args.save_every == 0 or args.eval_batches <= 0:
+    if args.eval_every == 0 or args.save_every == 0 or (args.eval_batches is not None and args.eval_batches <= 0):
         parser.error("eval/save intervals must be positive or -1, and eval batches must be positive")
     if not 0 < args.init_lr_frac <= 1:
         parser.error("--init-lr-frac must be in (0, 1]")
@@ -114,6 +117,8 @@ def run(args):
     if args.total_batch_size != pattern_positions:
         raise ValueError(f"total batch {args.total_batch_size} must equal {pattern_positions} text positions in one episode-mix pattern")
     accumulation = sum(shape.microbatches for shape in args.episode_mix)
+    if args.eval_batches is None:
+        args.eval_batches = accumulation
 
     # Match scripts/chat_sft.py unscaled base LRs; pretraining decays weight decay to zero.
     optimizer = model.setup_optimizer(
@@ -203,18 +208,22 @@ def run(args):
         }
 
     val_loss = None
+    val_loss_step = None
     step = 0
     training_seconds = 0.0
     while True:
         check_training_memory(device, step)
         last_step = progress.done
-        if last_step or (args.eval_every > 0 and step % args.eval_every == 0):
+        save_now = last_step or (args.save_every > 0 and step > 0 and step % args.save_every == 0)
+        if last_step or (args.eval_every > 0 and (step % args.eval_every == 0 or save_now)):
             val_loss = evaluate_sft_loss(forward_cycle, data_loader(val_dataset, device), args.eval_batches, text_length)
+            val_loss_step = step
             logger.info("%s", json.dumps({"step": step, "val_loss": val_loss}))
-        if last_step or (args.save_every > 0 and step > 0 and step % args.save_every == 0):
+        if save_now:
             synchronize(device)
             save_checkpoint(output_checkpoints, step, model.state_dict(),
-                            optimizer.state_dict() if last_step else None, metadata(step, val_loss))
+                            optimizer.state_dict() if last_step else None,
+                            metadata(step, val_loss if val_loss_step == step else None))
         if last_step:
             break
         lrm = sft_lr_multiplier(progress.fraction, args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac)
@@ -254,8 +263,11 @@ def main():
     configure_runtime_paths()
     os.environ.setdefault("NANOCHAT_ATTENTION_IMPL", "sdpa")
     os.environ.setdefault("NANOCHAT_DTYPE", "bfloat16" if args.device_type == "cuda" else "float32")
+    os.environ.setdefault("NANOCHAT_CUDA_MEMORY_LIMIT_GB", "80")
     os.environ.setdefault("NANOCHAT_MIN_SYSTEM_AVAILABLE_GB", "16")
+    os.environ.setdefault("NANOCHAT_CHECKPOINT_RESERVE_GB", "100")
     os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
     args.output_dir = args.output_dir.expanduser().absolute()
     if args.output_dir.is_symlink():
         raise ValueError("SFT output must be an owned directory, not a symlink")

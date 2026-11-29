@@ -252,6 +252,24 @@ def test_invalid_update_fails_before_forward_or_optimizer_step(invalid):
                    episode_mix=parse_episode_mix('2x2:2,3x1:1'), loss_config=configured_loss('microbatch'))
 
 
+def test_update_rejects_single_cycle_only_and_duplicate_cycle_mixes():
+    from nanochat.sft_dataloader import EpisodeShape
+
+    model = small_model()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+
+    def forbidden_forward(*args, **kwargs):
+        pytest.fail('Invalid episode mix reached the model')
+
+    with pytest.raises(ValueError, match='multi-cycle'):
+        sft_update(model, forbidden_forward, optimizer, iter([]), 0,
+                   episode_mix=(EpisodeShape(1, 2, 1),), loss_config=configured_loss('global-token', cycles=(1,)))
+    with pytest.raises(ValueError, match='distinct'):
+        sft_update(model, forbidden_forward, optimizer, iter([]), 0,
+                   episode_mix=(EpisodeShape(2, 2, 1), EpisodeShape(2, 1, 1)),
+                   loss_config=configured_loss('global-token', cycles=(2,)))
+
+
 def test_update_rejects_nonfinite_state_after_optimizer_step():
     model = small_model()
     batches = mixed_batches()

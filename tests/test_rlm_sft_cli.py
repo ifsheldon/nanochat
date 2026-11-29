@@ -154,6 +154,13 @@ def test_budget_must_equal_one_complete_pattern(local_pretraining, tmp_path, ove
     assert not (args.output_dir / "run.json").exists()
 
 
+def test_single_cycle_only_episode_mix_is_rejected_by_cli(capsys):
+    with pytest.raises(SystemExit) as exc:
+        rlm_sft.parse_args(["--episode-mix", "1x4:1", "--loss-weighting", "global-token"])
+    assert exc.value.code == 2
+    assert "multi-cycle" in capsys.readouterr().err
+
+
 def test_sft_uses_unscaled_base_lrs_matching_chat_sft(local_pretraining, tmp_path, monkeypatch):
     model, _, _ = local_pretraining
     recorded = {}
@@ -177,6 +184,43 @@ def test_sft_uses_unscaled_base_lrs_matching_chat_sft(local_pretraining, tmp_pat
     }
     matrix_groups = [g for g in recorded["optimizer"].param_groups if g["kind"] == "muon"]
     assert all(g["initial_lr"] == pytest.approx(0.02 * 0.8) for g in matrix_groups)
+
+
+def test_eval_batches_defaults_to_pattern_and_avoids_stale_checkpoint_val_loss(local_pretraining, tmp_path):
+    parsed = rlm_sft.parse_args(["--episode-mix", MIX, "--loss-weighting", "global-token"])
+    assert parsed.eval_batches is None
+
+    # Intermediate save at step 1 with --eval-every 5 evaluates fresh val_loss for step 1.
+    out_fresh = tmp_path / "fresh"
+    out_fresh.mkdir()
+    fresh_args = rlm_sft.parse_args([
+        "--checkpoint-dir", str(tmp_path / "source"), "--step", "7",
+        "--output-dir", str(out_fresh), "--device-type", "cpu",
+        "--episode-mix", MIX, "--loss-weighting", "global-token",
+        "--num-iterations", "2", "--load-optimizer", "0", "--no-compile",
+        "--eval-every", "5", "--save-every", "1",
+    ])
+    rlm_sft.run(fresh_args)
+    run_cfg = json.loads((out_fresh / "run.json").read_text())["sft_config"]
+    assert run_cfg["eval_batches"] == 3
+    meta1_fresh = json.loads((out_fresh / "checkpoints" / "meta_000001.json").read_text())
+    meta2_fresh = json.loads((out_fresh / "checkpoints" / "meta_000002.json").read_text())
+    assert meta1_fresh["val_loss"] is not None
+    assert meta2_fresh["val_loss"] is not None and meta2_fresh["val_loss"] != meta1_fresh["val_loss"]
+
+    # Intermediate save with --eval-every -1 records None instead of stale val_loss.
+    out_disabled = tmp_path / "disabled"
+    out_disabled.mkdir()
+    disabled_args = rlm_sft.parse_args([
+        "--checkpoint-dir", str(tmp_path / "source"), "--step", "7",
+        "--output-dir", str(out_disabled), "--device-type", "cpu",
+        "--episode-mix", MIX, "--loss-weighting", "global-token",
+        "--num-iterations", "2", "--load-optimizer", "0", "--no-compile",
+        "--eval-every", "-1", "--save-every", "1",
+    ])
+    rlm_sft.run(disabled_args)
+    meta1_disabled = json.loads((out_disabled / "checkpoints" / "meta_000001.json").read_text())
+    assert meta1_disabled["val_loss"] is None
 
 
 @pytest.mark.parametrize("mode", ["global-token", "group-token", "microbatch"])

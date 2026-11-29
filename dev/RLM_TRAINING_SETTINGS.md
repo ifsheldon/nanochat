@@ -251,7 +251,7 @@ Run `uv run --no-sync python -m scripts.rlm_sft --help` for all options.
 | `--loss-weighting {global-token,group-token,microbatch}` | Required | Global supervised-target mean (`global-token`, recommended default), explicit weights applied to each cycle group's supervised-target mean (`group-token`), or equal microbatch mean losses (`microbatch`) |
 | `--group-loss-weights CYCLES:WEIGHT,...` | Required only for `group-token` | Unique positive cycle keys must exactly match the episode mix; weights must be finite, nonnegative, and sum to one; forbidden with `global-token` and `microbatch` |
 | `--total-batch-size T` | Inherit from pretraining | Text positions per optimizer update; must equal `sum(cycles * batch_size * microbatches) * text_length` for exactly one complete mix |
-| `--eval-batches N` | `16` | Microbatches per held-out evaluation, not optimizer updates; validation always reports a global supervised-target mean |
+| `--eval-batches N` | One complete mix pattern (`sum(microbatches)`) | Microbatches per held-out evaluation, not optimizer updates; validation always reports a global supervised-target mean |
 | `--checkpoint-dir PATH` | `<run>/train/checkpoints` | Source pretraining checkpoint directory; `--step` selects a step, otherwise the latest complete checkpoint is loaded |
 | `--output-dir PATH` | `<run>/sft` | New SFT output directory; it must not already exist |
 

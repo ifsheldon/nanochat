@@ -161,7 +161,10 @@ def apply_schedule(optimizer, config, step, initial_decay):
 
 
 def apply_input_embedding_schedule(model, config, step):
-    frozen = step < config.input_embedding_frozen_updates
+    frozen = (
+        config.input_embedding_freeze is InputEmbeddingFreeze.PERMANENT
+        or step < config.input_embedding_frozen_updates
+    )
     if config.input_embedding_freeze is not InputEmbeddingFreeze.NONE:
         # Fixed groups preserve parameter identities on resume. Adam state is
         # created only when the table first receives a trainable gradient.

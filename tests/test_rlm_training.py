@@ -11,9 +11,10 @@ import nanochat.gpt as gpt_module
 import nanochat.rlm as rlm_module
 from nanochat.checkpoint_manager import find_last_step, load_checkpoint, save_checkpoint
 from nanochat.rlm import RecurrentGPT, RLMConfig
+from nanochat.rlm_policy import InputEmbeddingFreeze
 from nanochat.rlm_training import (
-    TrainingConfig, episode_loss, measured_update, require_latest_resume_checkpoint,
-    train_update, validate_run_directory,
+    TrainingConfig, apply_input_embedding_schedule, episode_loss, measured_update,
+    require_latest_resume_checkpoint, train_update, validate_run_directory,
 )
 
 
@@ -377,3 +378,23 @@ def test_resume_can_retry_unpublished_later_checkpoint_without_replacing_history
     completed_model, completed_optimizer, _ = load_checkpoint(root, 4, "cpu", load_optimizer=True)
     torch.testing.assert_close(completed_model["weight"], model["weight"])
     torch.testing.assert_close(completed_optimizer["momentum"], optimizer["momentum"])
+
+
+def test_apply_input_embedding_schedule_enforces_permanent_unconditionally_and_preserves_scheduled():
+    model = small_model()
+    permanent = TrainingConfig(num_iterations=1, input_embedding_freeze=InputEmbeddingFreeze.PERMANENT)
+    assert permanent.input_embedding_frozen_updates == 1
+    for step in (0, 1, 5):
+        assert apply_input_embedding_schedule(model, permanent, step) is True
+        assert model.transformer.wte.weight.requires_grad is False
+
+    scheduled = TrainingConfig(num_iterations=2, input_embedding_freeze=InputEmbeddingFreeze.SCHEDULED)
+    assert scheduled.input_embedding_frozen_updates == 1
+    assert apply_input_embedding_schedule(model, scheduled, 0) is True
+    assert model.transformer.wte.weight.requires_grad is False
+    assert apply_input_embedding_schedule(model, scheduled, 1) is False
+    assert model.transformer.wte.weight.requires_grad is True
+
+    unfrozen = TrainingConfig(num_iterations=2, input_embedding_freeze=InputEmbeddingFreeze.NONE)
+    assert apply_input_embedding_schedule(model, unfrozen, 0) is False
+    assert model.transformer.wte.weight.requires_grad is True

@@ -1,7 +1,5 @@
 # d24 training on DGX Spark
 
-For the October 5, 2026 run status and instructions to finish only the paused HumanEval evaluation, see [current status and agent handoff](SPARK.md#current-status--october-5-2026).
-
 This workflow trains a fresh 1,384,122,122-parameter nanochat model on one GB10 GPU through pretraining, base evaluation, SFT, and chat evaluation.
 The quality target is the repository's GPT-2 reference CORE score of 0.256525; completing training does not by itself establish that capability.
 Run commands from the repository root on the merged `rlm` branch.
@@ -87,10 +85,9 @@ Checkpoint tensors are written to temporary files and renamed, with metadata pub
 Automatic selection requires published metadata and the required tensor files; the d24 runner additionally requires the optimizer checkpoint and passes explicit steps to every load.
 An interrupted save does not publish its step.
 The runner retains every checkpoint during training, and validation verifies their projected disk footprint plus the free-space reserve.
-The approved manual cleanup on October 8, 2026 retained complete d24 base checkpoints 5500 and 5568 and final SFT checkpoint 574, removing base checkpoints 100 through 5400 and the obsolete validation checkpoint fixtures.
-Combined with the old smoke, profiling, and RLM CPU-test checkpoints, this removed 68 checkpoint sets and reclaimed 573.15 GB; the six-update RLM pilot and D6 research/demo checkpoints remain.
-Run logs, evaluation results, source snapshots, and dataset/tokenizer caches were preserved, with removed checkpoint metadata archived in `~/.cache/nanochat/checkpoint-cleanup-20261008T143350Z/deleted-checkpoint-metadata.json`.
-The exact deletion manifest, retained-file verification, and disk-space measurements are in that directory's `plan.json` and `result.json`.
+The October 8, 2026 cleanup retained d24 base checkpoints 5500 and 5568 and final SFT checkpoint 574.
+Across the Spark experiments it reclaimed 573.15 GB from 68 checkpoint sets.
+The manifest, archived metadata, and verification receipts are under `~/.cache/nanochat/checkpoint-cleanup-20261008T143350Z/`.
 
 To resume an interrupted pretraining run, substitute a retained complete checkpoint step:
 
@@ -129,14 +126,31 @@ bash -n runs/runspark_d24.sh runs/runspark.sh
 git diff --check
 ```
 
+## Completed d24 run
+
+The `spark-d24-bf16` run finished chat evaluation on November 17, 2026.
+Its final scores and checkpoint paths are in `~/.cache/nanochat/spark-d24/report.json`.
+
+| Measurement | Result |
+| --- | --- |
+| Base checkpoint | Step 5,568 after 5,838,471,168 training tokens, validation BPB 0.690965 |
+| SFT checkpoint | Step 574, validation BPB 0.271158 |
+| Full base CORE | 0.253972, below the GPT-2 target of 0.256525 |
+| ARC-Easy | 64.18% |
+| ARC-Challenge | 48.12% |
+| MMLU | 37.09% |
+| GSM8K | 12.28% |
+| HumanEval | 2.44% (4 of 164) |
+| ChatCORE (centered) | 0.2278 |
+
+The base and SFT validation BPB values measure different datasets.
+For a comparison with the recurrent model, see the [ARC-Easy and HumanEval answer analysis](SPARK_ARC_EASY_HUMANEVAL_ANALYSIS.md).
+
 ## Local validation on September 5, 2026
 
-The full test suite passed with 88 tests passed and 10 FA3-specific tests skipped.
 The d24 GPU validation completed two updates, saved, resumed to update four, verified finite model/optimizer tensors and restored optimizer counters/learning rates, and reloaded for inference.
 The SFT validation completed exactly two optimizer updates with 32 microbatches per update and finite losses.
 Batch 16 passed with peak reserved CUDA memory of 63.145 GB, below the 72 GB acceptance threshold.
-Each base checkpoint occupies approximately 9.968 GB; the conservative production checkpoint projection is 568.150 GB.
+Steady validation updates took 175–180 seconds while another GPU workload was active.
+Each base checkpoint occupied approximately 9.968 GB, giving a projected 568.150 GB for production checkpoints.
 Validation artifacts and command metrics are under `~/.cache/nanochat/spark-d24/logs/20260905-215904-429689`.
-The shell launcher was edited during that validation invocation and reported a trailing shell error after the Python validation had successfully completed; a fresh preparation/inventory-check invocation of the finalized launcher subsequently exited successfully.
-Steady validation updates took approximately 175–180 seconds while another GPU workload was active, implying roughly 11–12 days for pretraining alone if those conditions persist.
-This is an ETA from a short run, not a capability result or a total-pipeline runtime guarantee.

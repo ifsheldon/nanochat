@@ -1,8 +1,8 @@
 # Recurrent latent memory design
 
 This document covers the recurrent model, its data and loss contract, and architectural experiments.
-Hardware settings, resource probes, and implementation history belong to the [Spark training record](../spark-training/SPARK_RLM_PLAN.md) and [H100 implementation plan](../h100-training/H100_MULTI_GPU_PLAN.md).
-See the [Spark workflow](../spark-training/SPARK_RLM.md) or [H100 workflow](../h100-training/H100_RLM.md) for training commands.
+The [Spark guide](../spark-training/SPARK_RLM.md) records training commands, resource probes, and measured results.
+For H100 training, see the [workflow](../h100-training/H100_RLM.md) and [multi-GPU implementation plan](../h100-training/H100_MULTI_GPU_PLAN.md).
 
 ## Terminology
 
@@ -171,7 +171,7 @@ If prefetching is introduced, each in-flight episode must own its storage.
 
 Count supervised text tokens separately from internal Transformer positions.
 Memory slots and summary slots must not inflate the data budget, learning-rate schedule, or reported text throughput.
-See the [Spark batch accounting and memory probe](../spark-training/SPARK_RLM_PLAN.md#batch-accounting-and-memory-probe) for concrete episode, accumulation, and resource calculations.
+The [Spark batch accounting table](../RLM_TRAINING_SETTINGS.md#spark-batch-accounting-by-cycle-count) gives text targets, Transformer positions, and accumulation for two-, three-, and four-cycle episodes.
 
 ## Deferred token and loss experiments
 

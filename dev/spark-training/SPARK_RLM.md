@@ -1,10 +1,10 @@
 # Recurrent latent memory on DGX Spark
 
-This workflow implements the [RLM design](../RLM-architecture/RLM_DESIGN.md).
-The [Spark implementation and training record](SPARK_RLM_PLAN.md) preserves the initial recipe, implementation checklist, and experiment history.
-It trains models with differentiable memory between bounded text chunks and provides separate evaluation and sampling entry points.
+This workflow trains and evaluates models that pass differentiable memory between bounded text chunks, as described in the [RLM design](../RLM-architecture/RLM_DESIGN.md).
+The [Spark batch accounting table](../RLM_TRAINING_SETTINGS.md#spark-batch-accounting-by-cycle-count) compares text targets and Transformer input positions across cycle counts.
 Initialization defaults to fresh weights; an optional verified transfer initializes only the main input token embedding from an existing checkpoint.
-The same loader accepts a full checkpoint or a checkpoint containing only `transformer.wte.weight`; [H100 RLM handoff](../h100-training/H100_RLM.md) documents pretraining with the supplied asset bundle.
+The loader accepts a full checkpoint or one containing only `transformer.wte.weight`.
+The [H100 guide](../h100-training/H100_RLM.md) covers pretraining with the supplied asset bundle.
 The existing d24 production artifacts remain under `~/.cache/nanochat/spark-d24`.
 New runs use the repository's `training_run/<name>/`, selected with `NANOCHAT_RUN_NAME`; the default name is `pretrain-1`.
 The tokenizer lives in `<run>/tokenizer`, training and probe outputs default to `<run>/train`, and operator-profiling reports default to `<run>/profiles/<UTC timestamp>`.
@@ -249,173 +249,47 @@ Resume uses the saved RLM checkpoint and omits initialization flags.
 
 ### New run with scheduled input-embedding freezing
 
-Use `--input-embedding-freeze scheduled` together with the three `--init-embedding-*` options for a fresh run.
-Only the pretrained `transformer.wte.weight` table is frozen; copying happens before the freeze is applied, and the new `<EOM>` and summary parameters retain their fresh, trainable initialization.
-The table receives no gradient, weight decay, or Adam state updates while frozen.
-Its optimizer group remains in place, and its Adam moments are created on the first trainable update, using the learning rate at that point in the original schedule.
-The schedule freezes the first `floor(9 * num_iterations / 10)` completed updates and trains the table for the final `ceil(num_iterations / 10)` updates.
-For a 5574-update run, updates 1–5016 are frozen and update 5017 is the first trainable update.
-The initial configuration logs this boundary, and each update logs `input_embedding_frozen`.
-The compiled forward/backward may compile again when the table becomes trainable.
+For a fresh run, select `--input-embedding-freeze scheduled` and supply the pretrained input table and matching tokenizer through the three checkpoint initialization options or through `--init-embedding-bundle`.
+Only `transformer.wte.weight` is frozen for the first `floor(9 * num_iterations / 10)` updates.
+Its Adam state is created on the first trainable update, at the learning rate scheduled for that update.
+Each update records `input_embedding_frozen`.
+To continue the same schedule on resume, repeat `--input-embedding-freeze scheduled` and the original `--num-iterations`, and omit initialization options.
 
-The freeze policy is part of the saved training configuration.
-The current CLI expresses it with `--input-embedding-freeze`; historical Spark invocations used the former scheduled-only `--freeze-input-embedding` flag and retain their original source snapshots.
-To preserve this experiment's freeze schedule, resume with `--input-embedding-freeze scheduled` and the original full `--num-iterations`, and omit the three initialization options.
-Resume restores trained weights and optimizer state; the current freeze policy, update budget, and completed checkpoint step determine the phase.
-Keeping the policy and budget unchanged preserves the original schedule, while changing them changes the schedule without requiring configuration equality.
-Freezing a run without pretrained initialization provenance is rejected.
+The October 8 and October 10, 2026 runs both initialized the input table from d24 checkpoint 5568 and used 1023 text tokens per chunk, 512 memory slots, four cycles, batch 32, activation checkpointing, BF16, and SDPA.
+Each update accumulated eight microbatches for 1,047,552 real text targets, giving 5,839,054,848 targets over the planned 5574 updates.
+Both launched with a 100 GB CUDA allocator cap and a 12 GB system-memory guard.
 
-The fresh run was launched on October 10, 2026 at 00:57 SGT with committed training source `0bd758d2b56d1d8c9fe07bda80c36eb3be327d8f` and the following configuration, expressed with the current CLI:
+**October 10, scheduled freezing.**
+Run `pretrain-u4-b32-frozen-20261010` started at revision `0bd758d2b56d1d8c9fe07bda80c36eb3be327d8f` with asynchronous rolling checkpoints and ten numbered checkpoints retained at ten-update intervals.
+The table was scheduled to stay frozen through update 5016 and become trainable at 5017.
 
-```bash
-NANOCHAT_BASE_DIR="$HOME/.cache/nanochat/spark-d24" \
-NANOCHAT_DTYPE=bfloat16 NANOCHAT_ATTENTION_IMPL=sdpa OMP_NUM_THREADS=1 \
-NANOCHAT_CUDA_MEMORY_LIMIT_GB=100 \
-NANOCHAT_MIN_SYSTEM_AVAILABLE_GB=12 \
-NANOCHAT_CHECKPOINT_RESERVE_GB=100 \
-uv run --no-sync python -m scripts.rlm_train \
-    --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
-    --total-batch-token-size 1047552 \
-    --mode train --num-iterations 5574 --cycles 4 \
-    --device-batch-size 32 --activation-checkpointing \
-    --save-every 10 --keep-checkpoints 10 --checkpoint-mode async \
-    --init-embedding-checkpoint-dir "$HOME/.cache/nanochat/spark-d24/base_checkpoints/spark-d24-bf16" \
-    --init-embedding-step 5568 \
-    --init-embedding-tokenizer "$HOME/.cache/nanochat/spark-d24/tokenizer/tokenizer.pkl" \
-    --input-embedding-freeze scheduled \
-    --output-dir "$HOME/.cache/nanochat/spark-rlm/pretrain-u4-b32-frozen-20261010"
-```
+| Date (SGT) | Checkpoint and observation |
+| --- | --- |
+| October 10 | Update 2 reached loss 10.255392 in 196.11 s with 78.803 GB CUDA reserved and at least 23.139 GB of system memory available. The input table still matched the source SHA-256 and had no Adam state. The EOM and summary inputs had each completed two Adam steps. |
+| October 15–16 | Available system memory fell to 10.686 GB and stopped training before update 2491. Resume from checkpoint 2490 at revision `269a269` used an 8 GB guard. Update 2491 finished with loss 2.563202. |
+| October 21–27 | Training paused at checkpoint 4572, then resumed from the archived `attempts/20261016T094647.740852Z/source/` in the run directory. Update 4573 took 209.58 s and reached loss 2.399954. |
+| October 27 | Training paused at checkpoint 4906 of 5574, while the input table was still frozen. The upgraded PyTorch 2.14.1+cu132 runtime successfully loaded this checkpoint. |
 
-The persistent user service is `nanochat-rlm-u4-b32-frozen-20261010.service`, using the locked `.venv/bin/python` and recording both output streams in `pretrain-u4-b32-frozen-20261010.log` beside the run directory.
-The adjacent `pretrain-u4-b32-frozen-20261010-launch.json` records the exact command, environment, revision, resource checks, and the passing 406-test suite with 10 skipped tests.
-Automatic restart is disabled; a failure or reboot requires an explicit resume from the latest complete checkpoint.
-Use the original budget and freeze policy to continue the same experiment schedule.
-The older October 8 run remains paused and retains its existing checkpoints.
-
-```bash
-systemctl --user status nanochat-rlm-u4-b32-frozen-20261010.service
-tail -f "$HOME/.cache/nanochat/spark-rlm/pretrain-u4-b32-frozen-20261010.log"
-```
-
-Startup verification passed after two completed updates and publication of both rolling and numbered checkpoint 2.
-The updates had losses 10.369809 and 10.255392 and took 293.66 and 196.11 seconds; the first included compilation, while the second compiled no additional graphs.
-Both records contain `duration_seconds`, `last_batch_loss`, all four cycle means, `input_embedding_frozen: true`, and passing finite-state checks.
-The second update peaked at 77.421 GB allocated and 78.803 GB reserved, with minimum system available memory of 23.139 GB under the configured 100 GB allocator cap and 12 GB system guard.
-CPU mapping of the 9.766 GB numbered checkpoint verified that the input table's SHA-256 still matches the initialized pretrained table exactly and that it has no Adam state, while `<EOM>` and summary inputs each have Adam step 2.
-The check reconstructed parameter identities with a meta-device model and did not allocate a GPU model or interrupt training.
-The run's `startup-verification.json` records these checks, source provenance, and the service's active state at 01:06 SGT.
-
-On October 15, 2026, training stopped before applying update 2491 because sampled available system memory fell to 10.686 GB, below the configured 12 GB guard.
-Rolling and numbered checkpoint 2490 had both been saved.
-On October 16 at 17:46 SGT, the same service was relaunched from that checkpoint with the approved 8 GB system-memory guard and the CLI at revision `269a269`.
-The resumed configuration retains the 5574-update budget, four cycles, batch 32, activation checkpointing, scheduled freezing through update 5016 with unfreezing at 5017, and asynchronous checkpointing with numbered saves every ten updates and ten retained numbered checkpoints.
-The 8 GB guard applies to this run; the general 16 GB default and the historical measurements above remain unchanged.
-The command below expresses that resume configuration with the current CLI and explicitly selects the matching d24 reference profile because the historical run predates checkpoint profile copies.
-
-```bash
-NANOCHAT_BASE_DIR="$HOME/.cache/nanochat/spark-d24" \
-NANOCHAT_DATASETS_DIR="$HOME/.cache/nanochat/spark-d24" \
-NANOCHAT_TRAIN_SHARDS=170 \
-NANOCHAT_DTYPE=bfloat16 NANOCHAT_ATTENTION_IMPL=sdpa OMP_NUM_THREADS=1 \
-NANOCHAT_CUDA_MEMORY_LIMIT_GB=100 \
-NANOCHAT_MIN_SYSTEM_AVAILABLE_GB=8 \
-NANOCHAT_CHECKPOINT_RESERVE_GB=100 \
-PYTORCH_ALLOC_CONF=expandable_segments:True \
-PYTHONUNBUFFERED=1 CUDA_VISIBLE_DEVICES=0 \
-uv run --no-sync python -m scripts.rlm_train \
-    --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
-    --total-batch-token-size 1047552 \
-    --mode train --num-iterations 5574 --cycles 4 \
-    --device-batch-size 32 --activation-checkpointing \
-    --save-every 10 --keep-checkpoints 10 --checkpoint-mode async \
-    --input-embedding-freeze scheduled --resume-latest \
-    --output-dir "$HOME/.cache/nanochat/spark-rlm/pretrain-u4-b32-frozen-20261010"
-```
-
-The relaunch reuses `nanochat-rlm-u4-b32-frozen-20261010.service` and appends to `~/.cache/nanochat/spark-rlm/pretrain-u4-b32-frozen-20261010.log`.
-The exact launch command, environment, revision, and checkpoint are recorded in `~/.cache/nanochat/spark-rlm/pretrain-u4-b32-frozen-20261010-resume-20261016T094646Z.json`.
-The first resumed update, 2491, completed at 17:53 SGT with loss 2.563202, passing finite-state checks, and minimum system available memory of 30.531 GB.
-It took 396.05 seconds including compilation, and its rolling checkpoint was durably published at 17:54 SGT while training continued.
-
-On October 21, 2026 at 14:57 SGT, training was stopped at the user's request.
-The service became inactive and its process exited; CPU-only checkpoint metadata verification confirmed that `checkpoints/latest.pt` preserved completed update 4572 of 5574.
-The run remained paused until the user requested resumption on October 27.
-
-On October 27 at 02:53 SGT, the same service resumed from checkpoint 4572 with the existing 8 GB system-memory guard, 100 GB CUDA allocator cap, and unchanged training and checkpoint settings.
-It runs from the verified source snapshot in `attempts/20261016T094647.740852Z/source/` under the run directory, using the existing Python 3.10.21 and PyTorch 2.14.0+cu132 environment.
-This preserves the previous run's source at revision `269a269`, including the scheduled checkpoint at update 5016 and scheduled embedding unfreezing at update 5017, while the repository checkout stays on `spark-rlm`.
-The launch supplies `GIT_DIR` for the repository and `GIT_WORK_TREE` for that source snapshot so the trainer records the checkout revision and the captured source's diff; its source manifest matches the previous attempt exactly.
-The complete command, environment, source identity, and checkpoint are recorded in `~/.cache/nanochat/spark-rlm/pretrain-u4-b32-frozen-20261010-resume-20261026T185345Z.json`.
-The first resumed update, 4573, completed with loss 2.399954 in 209.58 seconds, passed finite-state checks, and observed at least 40.757 GB of available system memory; its rolling checkpoint was durably published at 02:57 SGT while training continued.
-
-On October 27 at 21:08 SGT, training was stopped at the user's request before upgrading PyTorch.
-The service became inactive and all training processes exited; CPU-only checkpoint metadata verification confirmed that `checkpoints/latest.pt` preserved completed update 4906 of 5574.
-The project dependency and lockfile were then updated to PyTorch 2.14.1, and `uv sync --locked --extra gpu --group dev --inexact` upgraded the Spark environment to PyTorch 2.14.1+cu132 and its required CUDA 13.2 libraries while retaining Python 3.10.21 and Triton 3.8.0.
-The upgraded runtime successfully read checkpoint 4906 and passed compiled BF16 CUDA matrix multiplication with backward propagation and all three SDPA GPU tests.
-The CPU test suite passed with 551 tests passing and 22 skipped, and the lockfile check passed.
-The installed `nvidia-cusparselt-cu13==0.8.1` wheel has an internal `manylinux2014_sbsa` tag despite its `aarch64` filename, so `uv sync --check` reports that package for reinstallation even immediately after a successful sync.
-PyTorch requires that exact package version; the documented training commands use `uv run --no-sync` and the runtime checks passed.
-Training remains paused at update 4906.
+The Spark run directory is `~/.cache/nanochat/spark-rlm/pretrain-u4-b32-frozen-20261010/`.
+Its `startup-verification.json` records the startup measurements.
+The adjacent `pretrain-u4-b32-frozen-20261010-launch.json` and the two resume records ending in `20261016T094646Z.json` and `20261026T185345Z.json` contain the commands, environments, and source revisions.
+To resume that configuration with the current CLI, set `--output-dir` to the frozen run directory, use the cached dataset and tokenizer described above, and select `--model-profile model_profiles/rlm-d24-c1023-m512.jsonc` with `--resume-latest`.
+Retain the four-cycle, batch-32 settings, original token and update budgets, scheduled freeze policy, and 8 GB system-memory guard.
 
 ### Four-cycle pretraining with the step-5568 input embedding
 
-The selected full run uses four cycles, batch 32, activation checkpointing, and terminal-summary omission.
-Its 5574-update budget consumes 5,839,054,848 real text targets, with eight accumulation microbatches per update.
-Only `transformer.wte.weight` is copied from the completed d24 checkpoint at step 5568.
-The Transformer, additional value embeddings, LM head, shared summary input, and `<EOM>` input retain their normal fresh initialization, and every parameter remains trainable.
-The new summary and `<EOM>` inputs are separate model parameters, so the existing tokenizer vocabulary is unchanged.
+**October 8, trainable input table.**
+Run `pretrain-u4-b32-20261008` kept the pretrained input table trainable from the start.
+Update 2 reached loss 10.255342 in 195.70 s, with 79.558 GB peak CUDA reserved and at least 33.33 GB of system memory available.
+Saving the 9.968 GB step-2 checkpoint took 39.22 s.
+When training stopped on October 9 after update 381, the periodic save policy had last published checkpoint 300, leaving 81 completed updates to repeat on resume.
 
-```bash
-NANOCHAT_BASE_DIR="$HOME/.cache/nanochat/spark-d24" \
-NANOCHAT_DTYPE=bfloat16 NANOCHAT_ATTENTION_IMPL=sdpa OMP_NUM_THREADS=1 \
-NANOCHAT_CUDA_MEMORY_LIMIT_GB=100 \
-NANOCHAT_MIN_SYSTEM_AVAILABLE_GB=12 \
-NANOCHAT_CHECKPOINT_RESERVE_GB=100 \
-uv run --no-sync python -m scripts.rlm_train \
-    --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
-    --total-batch-token-size 1047552 \
-    --mode train --num-iterations 5574 --cycles 4 \
-    --device-batch-size 32 --activation-checkpointing \
-    --save-every 10 --keep-checkpoints 10 --checkpoint-mode async \
-    --init-embedding-checkpoint-dir "$HOME/.cache/nanochat/spark-d24/base_checkpoints/spark-d24-bf16" \
-    --init-embedding-step 5568 \
-    --init-embedding-tokenizer "$HOME/.cache/nanochat/spark-d24/tokenizer/tokenizer.pkl" \
-    --output-dir "$HOME/.cache/nanochat/spark-rlm/pretrain-u4-b32-20261008"
-```
-
-The initializer requires identical source and target tokenizer bytes, vocabulary, embedding width, padded table shape, and dtype.
-It loads the source table through a CPU mapping and records checkpoint, metadata, tokenizer, and embedding SHA-256 identities in the run contract.
-`embedding-initialization.json` verifies the copied table's exact digest before optimizer construction.
-Resume restores the RLM checkpoint's trained weights and saved initialization provenance without reopening or reapplying the original d24 checkpoint.
-For this run, use `--save-every 10 --keep-checkpoints 10 --checkpoint-mode async` when resuming and omit all three `--init-embedding-*` arguments.
-The 100 GB allocator cap and 12 GB system guard are explicit settings for this selected configuration; the general defaults remain unchanged.
-Ten numbered checkpoints require approximately 100 GB, plus approximately 10 GB for `latest.pt` and another approximately 10 GB temporarily while replacing it or publishing a numbered checkpoint.
-The earlier four-cycle probe projects about 12.6 days for training updates alone; checkpointing and other overhead add to this estimate.
-
-The selected run was launched on October 8, 2026 at 14:54 UTC as the user service `nanochat-rlm-u4-b32-20261008.service`.
-The service uses the repository's locked `.venv/bin/python`, records both output streams in the adjacent `.log` file, and continues after the interactive session ends.
-User lingering is enabled; automatic restart is disabled, so a failure or reboot requires an explicit resume from the latest complete checkpoint.
-The adjacent `pretrain-u4-b32-20261008-launch.json` records the exact command, environment, service name, and validation results.
-
-```bash
-systemctl --user status nanochat-rlm-u4-b32-20261008.service
-tail -f "$HOME/.cache/nanochat/spark-rlm/pretrain-u4-b32-20261008.log"
-```
-
-Startup verification completed two updates with finite losses, gradients, model weights, and optimizer state.
-Their losses were 10.369809 and 10.255342, with elapsed times of 208.17 and 195.70 seconds; update 2 compiled no additional graphs.
-Peak CUDA allocated and reserved memory reached 77.824 GB and 79.558 GB, and the second update retained at least 33.33 GB of system available memory.
-The complete step-2 checkpoint contains 9.968 GB of model, optimizer, and metadata files and passed run-contract and retention verification.
-Saving took 39.22 seconds, did not increase CUDA reservation, and retained at least 32.80 GB of system available memory.
-Training continued after this early save; `startup-verification.json` records the measurements and service status at verification time.
-The user stopped this run on October 9, 2026 at 19:46 SGT after update 381; the process exited and released its GPU allocations.
-The latest complete checkpoint at that stop was update 300, so resuming will repeat the 81 completed updates that were not checkpointed under the earlier periodic-only policy.
-The subsequent rolling-checkpoint change bounds future loss while saves succeed; it cannot recover those already discarded weights, and warning-only save failures can increase the unsaved gap.
-`pause.json` records the stopped state, verified checkpoint files, environment, and resume arguments preserving the 5574-update horizon and latest-ten numbered-checkpoint policy.
-Resume from the saved update 300 with `--resume-from-step 300`; after a new rolling checkpoint is published, use `--resume-latest`.
-The earlier source-transition receipt and source snapshot remain under this run's `resume-preparation/` as historical records.
-When using the recorded command in `pause.json` with current code, omit the obsolete `--resume-transition` option and its receipt path.
-Preparing this change did not restart training or alter checkpoint 300 and the founding run record.
+The run directory is `~/.cache/nanochat/spark-rlm/pretrain-u4-b32-20261008/`.
+The files `startup-verification.json` and `pause.json` record the startup measurements and paused state.
+The source snapshot is in `resume-preparation/`, and the adjacent `pretrain-u4-b32-20261008-launch.json` records the exact launch environment and command.
+For this recorded stop, select `--resume-from-step 300`, omit initialization and the historical `--resume-transition` option, and resume with `--save-every 10 --keep-checkpoints 10 --checkpoint-mode async`.
+Once a rolling checkpoint exists, use `--resume-latest`.
+Allow about 100 GB for the retained numbered checkpoints, 10 GB for `latest.pt`, and another 10 GB while publishing its replacement or a numbered checkpoint.
 
 The rolling save path was validated on October 9 using checkpoint 300 loaded on the GPU, without executing training updates.
 The initial 9.968 GB bundle write took 37.41 seconds and atomic replacement took 39.72 seconds; a full GPU reload preserved the metadata and passed finite model and optimizer-state checks.
@@ -830,7 +704,15 @@ Artifacts are in `~/.cache/nanochat/spark-rlm/learning-6-20261008`, including `r
 The experiment's step-6 model and optimizer files were removed during the October 9 housekeeping described below.
 The invocation's source snapshot records the implementation used for this pilot.
 The pilot also predates the learned `<EOM>` parameter; the current implementation intentionally has no old-layout compatibility path.
-Matched ordinary 2048-token and independent 1024-token training baselines, longer-horizon quality comparisons, and learning-efficiency claims remain future experiments.
+The pilot leaves the following experiments open.
+
+- Compare the recurrent model with ordinary 2048-token training and independent 1024-token chunks on matched training data and prediction targets.
+  Predefine the held-out comparison and how to report uncertainty, verify stable training and gradients through the recurrence, and test whether relevant memory improves later predictions.
+- Report elapsed time or measured compute alongside equal-data results, and run an equal-compute comparison before claiming a learning-efficiency gain.
+- Extend the unroll on longer passages from the same document where resources permit, measuring memory and throughput at each unroll length.
+- Test repeated memory rewriting and inference rollouts beyond the trained horizon.
+- If longer packed episodes mostly cross into unrelated documents, evaluate a document-contiguous training sampler.
+- Evaluate detached streaming state separately if a later experiment carries memory across training episodes.
 
 ## Experiment checkpoint housekeeping
 
@@ -854,13 +736,4 @@ git diff --check
 
 The targeted tests cover causal isolation, cross-cycle gradients, shifted target accounting, loader buffer lifetime, optimizer/summary state, input-table-only initialization, interrupted rolling saves and retention, exact fixture training/resume, generation rollover, and paired memory interventions.
 An additional CPU comparison against the pre-refactor ordinary GPT exactly matched logits, parameter gradients, cached prefill/decode, parameter counts, and optimizer groups in FP32/BF16 with full attention and sliding attention with grouped-query heads.
-After removing the freezing option and standalone recall diagnostic on October 8, 2026, `NANOCHAT_ATTENTION_IMPL=sdpa OMP_NUM_THREADS=1 uv run --no-sync python -m pytest -q` completed with 176 passed and 10 skipped, including the available CUDA tests.
-The uv lock check, shell syntax checks for the existing Spark runners, and diff whitespace check also passed.
-The subsequent pretrained-input initialization, retention, and integrated resume changes passed the same full command with 220 passed and 10 skipped, including the available CUDA tests.
-The rolling-checkpoint and interrupted-retention changes passed the full command on October 9 with 329 passed and 10 skipped, including the available CUDA tests, as well as the lock, runner syntax, and diff checks above.
-The subsequent async writer, warning-and-continue policy, ten-update defaults, and recoverable numbered publication passed the full command with 388 passed and 10 skipped, including actual CUDA copy-stream and state-round-trip tests.
-The pinned-staging follow-up passed with 392 tests and 10 skipped, including actual CUDA snapshot reuse, shared storage and strided views, exact latest/numbered state, failed-copy drainage, and the optimizer mutation barrier.
-The scheduled-freezing and additional loss logging changes passed with 406 tests and 10 skipped, including compiled unfreezing with activation checkpointing, exact resume across the freeze boundary, delayed Adam state in pinned checkpoints, profiler freeze behavior, and independent accumulation-loss checks.
-The standard-library logging follow-up passed all 52 tests in `tests/test_rlm_train_cli.py` and `tests/test_rlm_checkpointing.py`, verifying per-update duration agreement between logs, JSONL, and results across resume, plus warning severity and checkpoint recovery.
-Before the October 10 launch, the complete current tree passed the full suite with 406 tests and 10 skipped, plus the uv lock, runner shell syntax, and diff whitespace checks.
 Run the project's full required checks before committing.

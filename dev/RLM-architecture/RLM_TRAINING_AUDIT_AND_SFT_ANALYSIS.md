@@ -164,7 +164,7 @@ Original `chat_sft.py` absorbed Items 2–4 without destabilizing ("worked clean
       )
       optimizer.load_state_dict(local_optimizer)     # line 413: overwrites param_groups (including initial_lr!)
   ```
-  While [`RLM_TRAINING_SETTINGS.md`](../RLM_TRAINING_SETTINGS.md#L203) documents that saved optimizer base learning rates are preserved on resume, two real inconsistencies occur:
+  While [`RLM_TRAINING_SETTINGS.md`](../RLM_TRAINING_SETTINGS.md#checkpoints-stopping-and-resume) documents that saved optimizer base learning rates are preserved on resume, two real inconsistencies occur:
   1. `decay` returned by `build_optimizer` on line `408` is **not** overwritten by `load_state_dict`, so `apply_schedule` ([`nanochat/rlm_training.py`](../../nanochat/rlm_training.py#L154-L156)) applies the **new** CLI `--weight-decay` / `--total-batch-token-size` `decay` to Muon groups while scaling the **old** saved `initial_lr`!
   2. Resumed `attempts/<ts>/run.json` and subsequent `meta_*.json["training_config"]` record the **new** CLI `--embedding-lr`, `--matrix-lr`, etc., even though training silently uses the old saved `initial_lr`.
   *(Contrast [`scripts/rlm_sft.py`](../../scripts/rlm_sft.py#L125-L137) and [`scripts/chat_sft.py`](../../scripts/chat_sft.py#L155-L159), which snapshot `base_lrs` before `load_state_dict` and explicitly reapply them.)*

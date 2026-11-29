@@ -4,9 +4,12 @@ Recorded on November 18, 2026.
 Related tracking: [Issue #1 (Evaluation of SFT checkpoints)](https://github.com/ifsheldon/nanochat/issues/1), [Issue #2 (Uncropped best-fit buffering)](https://github.com/ifsheldon/nanochat/issues/2), [`SPARK_D24.md`](SPARK_D24.md), [`SPARK_RLM.md`](SPARK_RLM.md), and [`RLM_LONG_DOCUMENTS.md`](../RLM-architecture/RLM_LONG_DOCUMENTS.md).
 
 This report inspects the actual predictions, logit distributions, and generated completions of **Base `spark-d24` SFT (`step 574`)** ([`scripts/chat_eval.py`](../../scripts/chat_eval.py)) and **RLM `nanochat-rlm` SFT (`step 504`)** ([`scripts/rlm_chat_eval.py`](../../scripts/rlm_chat_eval.py)) across all **2,376 `ARC-Easy`** test questions and all **164 `HumanEval`** test problems.
+On the other ChatCORE tasks, Base led RLM by 0.25 percentage points on ARC-Challenge, 1.50 on MMLU, and 0.23 on GSM8K.
 
 > [!NOTE]
-> **Both checkpoints predate the [Issue #2](https://github.com/ifsheldon/nanochat/issues/2) data-loader fixes:** `spark-d24` and `rlm-exps/nanochat-rlm` (`pretrain-2`, SFT started Nov 4, 2026) were **both** trained with the original uncropped best-fit packers in pretraining (`dataloader.py` before `cac87dc`) and SFT (`sft_data_loader_bos_bestfit` in `sft_dataloader.py` before `a9647d4` / `db62a3e`). Neither checkpoint includes arrival-cropping or mixed-episode SFT packing; only their fixed row lengths (`2,048` vs. `4,092` tokens) differed under the same uncropped packers.
+> **Both checkpoints predate the [Issue #2](https://github.com/ifsheldon/nanochat/issues/2) data-loader fixes:** `spark-d24` and `rlm-exps/nanochat-rlm` (`pretrain-2`, SFT started Nov 4, 2026) were **both** trained with the original uncropped best-fit packers in pretraining (`dataloader.py` before `cac87dc`) and SFT (`sft_data_loader_bos_bestfit` in `sft_dataloader.py` before `a9647d4` / `db62a3e`). The fixed rows held `2,048` text tokens for Base and `4,092` for RLM.
+> Both SFT runs targeted one epoch of the same `SmolTalk + MMLU×3 + GSM8K×4` mixture.
+> They also differed in architecture and training settings, so this checkpoint comparison cannot isolate the effect of packing, update count, or recurrent memory. [Training audit](../RLM-architecture/RLM_TRAINING_AUDIT_AND_SFT_ANALYSIS.md)
 
 ---
 
@@ -19,7 +22,7 @@ Every `ARC-Easy` prompt is between **`43` and `213` tokens** (median `71`), so R
 | Performance Axis | Semantically Same Answer (`1,537 / 2,376` = `64.69%`) | Semantically Different Answers (`839 / 2,376` = `35.31%`) |
 | --- | --- | --- |
 | **Do Well** *(Correct science / eliminative reasoning)* | **Both Correct — Same Option: `1,148` (`48.32%`)**<br>• High-confidence shared elementary science facts (organ systems, phase changes, direct measurement design, food webs, climate effects).<br>• Both place `~99.98%` median vocabulary mass directly on the valid choice tokens. | **Asymmetric Wins — One Correct, One Wrong: `632` (`26.60%`)**<br>• **Base Right / RLM Wrong: `377` (`15.87%`)** — RLM struggles more on lab-tool selection (`-9.11 pp`), quantitative/unit problems (`-13.46 pp`), and basic matter/resource taxonomy (`-6.43 pp`), plus `1/2/3/4` digit-labeled items (`vocab_mass = 0.676` vs. Base `0.975`). In **`71.4%`** of these `377` items, RLM ranked the gold option **#2**.<br>• **RLM Right / Base Wrong: `255` (`10.73%`)** — RLM beats Base on **negation/exception** prompts (`"not"`, `"except"`, `"least"`: `50.00%` vs. `44.87%`, `+5.13 pp`) and resists surface word-overlap traps where Base stumbles. In **`71.8%`** of these `255` items, Base ranked gold **#2**. |
-| **Do Badly** *(Misconceptions, lexical traps, formula errors)* | **Both Wrong — Identical Distractor: `389` (`16.37%`)**<br>• Conditional agreement on the exact same wrong choice is **`65.3%`** (`389 / 596`), nearly **2× random chance (`33.3%`)**.<br>• Driven by four shared 1.4B traps: (1) echoing words from the question stem, (2) keyword association ignoring physical mechanism, (3) inverting subject/object relations, and (4) shared folk-science misconceptions. | **Both Wrong — Different Distractors: `207` (`8.71%`)**<br>• Low-confidence multi-step arithmetic, unit ratios, or quantitative recall where both models spread probability flatly (`0.30–0.50`) across choices and guess different wrong operations or magnitudes. |
+| **Do Badly** *(Misconceptions, lexical traps, formula errors)* | **Both Wrong — Identical Distractor: `389` (`16.37%`)**<br>• Conditional agreement on the exact same wrong choice is **`65.3%`** (`389 / 596`).<br>• The examples below show four patterns: (1) echoing words from the question stem, (2) keyword association ignoring physical mechanism, (3) inverting subject/object relations, and (4) shared folk-science misconceptions. | **Both Wrong — Different Distractors: `207` (`8.71%`)**<br>• Low-confidence multi-step arithmetic, unit ratios, or quantitative recall where both models spread probability flatly (`0.30–0.50`) across choices and guess different wrong operations or magnitudes. |
 
 ### 1.2 Concrete `ARC-Easy` Examples Across All Four Quadrants
 
@@ -40,7 +43,7 @@ Every `ARC-Easy` prompt is between **`43` and `213` tokens** (median `71`), so R
   - **Gold / Base `2` (`p = 0.990`):** `atoms` vs. **RLM `4` (`p = 0.527`):** `compounds`.
 - **`#2236` (Resource Classification):** *"Which of the following is best classified as a nonrenewable resource?"*
   - **Gold / Base `B` (`p = 0.968`):** `Aluminum` vs. **RLM `A` (`p = 0.912`):** `Grass` (inverted renewable vs. nonrenewable).
-- **`#74` (`1/2/3/4` Format Leakage in Generative Probe):** On numeric choice labels `['1','2','3','4']`, RLM picked gold `2` under logit argmax, but when decoded unconstrained it wrote full prose (`"Oxygen is released during photosynthesis..."`) because MMLU SFT only supervises `A/B/C/D`.
+- **`#74` (`1/2/3/4` Format Leakage in Generative Probe):** On numeric choice labels `['1','2','3','4']`, RLM picked gold `2` under logit argmax, but when decoded unconstrained it wrote full prose (`"Oxygen is released during photosynthesis..."`).
 
 #### Quadrant 2B: Asymmetric — RLM Well / Base Badly (`255` items)
 
@@ -90,11 +93,9 @@ Every `ARC-Easy` prompt is between **`43` and `213` tokens** (median `71`), so R
 
 ## 2. `HumanEval` (`N = 164`: RLM `9.76%` vs. Base `2.44%`)
 
-> [!IMPORTANT]
-> **Key Empirical Finding from Reading All 164 Completions:**
-> NanoChat's SFT mixture (`SmolTalk + MMLU×3 + GSM8K×4`) has **no dedicated code-completion dataset**—all Python supervision comes from `SmolTalk` chat turns, where a user prompt containing `def foo(...): """..."""` is usually an **already-written function** to *explain*, *demonstrate*, or *refactor*. Both models show this prior (`"Here's a more concise version of the function:"` appears in `25.6%` of Base and `19.5%` of RLM completions), **but Base frequently treats the prompt stub as an already-implemented function and outputs only an explanation or a `print(foo(...))` usage demo (`32 / 164 = 19.5%` missing `def <entry_point>` in block #1), whereas RLM almost always writes the actual `def <entry_point>` implementation (`160 / 164 = 97.6%`)**.
->
-> In fact, on **`12` of the `13` problems where RLM passed and Base failed**, Base failed solely because it explained or called the function instead of implementing it in its first code block.
+On 12 of the 13 problems that RLM passed and Base failed, the grader received no definition of the requested function from Base.
+Some completions explained the function or showed how to call it.
+The phrase “Here's a more concise version of the function:” appeared in 25.6% of Base completions and 19.5% of RLM completions.
 
 ### 2.1 Structural & Execution Diagnostics Across All 164 Problems
 
@@ -104,6 +105,7 @@ Every `ARC-Easy` prompt is between **`43` and `213` tokens** (median `71`), so R
 | Emits runnable `def <entry_point>` in first extracted block | `132 / 164` (`80.5%`) | **`160 / 164` (`97.6%`)** |
 | Never defines `def <entry_point>` (explains / calls imagined fn) | **`30 / 164` (`18.3%`)** | `3 / 164` (`1.8%`) |
 | Puts `print(fn(...))` usage in block #1 and `def` in later block | `2 / 164` (`1.2%`) | `1 / 164` (`0.6%`) |
+| Mean completion length in tokens | `289.3` | `272.8` |
 | Hits `512`-token ceiling without assistant-end stop token | `24 / 164` (`14.6%`) | `17 / 164` (`10.4%`) |
 | Degenerate line-repetition loop to `512` tokens | `15 / 164` (`9.1%`) | `8 / 164` (`4.9%`) |
 | `AssertionError` (callable fn ran & failed a test case) | `78 / 164` (`47.6%`) | `85 / 164` (`51.8%`) |
@@ -116,7 +118,7 @@ Every `ARC-Easy` prompt is between **`43` and `213` tokens** (median `71`), so R
 | Performance Axis | Semantically Same Answers (`39 / 164` = `23.78%`) | Semantically Different Answers (`125 / 164` = `76.22%`) |
 | --- | --- | --- |
 | **Do Well** *(Correct, idiomatic Python passing all unit tests)* | **Both Pass — Same Implementation: `2` (`1.22%`)**<br>• `HumanEval/23` (`strlen`): identical `return len(string)`.<br>• `HumanEval/42` (`incr_list`): identical `return [x + 1 for x in l]`. | **Both Pass via Different Algorithm (`1`) + Asymmetric Wins (`14`): `15` (`9.15%`)**<br>• **Both Pass, Different Algorithm (`1`):** `HumanEval/60` (`sum_to_n`) — Base writes `sum(range(1, n + 1))` with `n < 1` guard; RLM writes closed-form `n * (n + 1) // 2`.<br>• **RLM Passes / Base Fails (`13`):** RLM writes concise, idiomatic one-liners or standard loops (`is_prime`, `greatest_common_divisor`, `remove_vowels`, `is_palindrome`, `unique`, `filter_integers`, etc.); Base explains/calls a non-existent function on `12 / 13` and makes an off-by-one `range(n)` error on `1 / 13` (`string_sequence`).<br>• **Base Passes / RLM Fails (`1`):** `HumanEval/55` (`fib`) — Base writes valid recursion; RLM writes `def fib(n): return fib(n)` (`RecursionError`). |
-| **Do Badly** *(Failed tests, unrunnable wrappers, truncation)* | **Both Fail — Same Bug or Same Structural Trap: `37` (`22.56%`)**<br>• **`20` Functionally Equivalent Buggy Functions** (`7` AST-identical), caused by **function-name priming** overriding the docstring spec (`right_angle_triangle`, `unique_digits`, `largest_smallest_integers`, `all_prefixes`, `sort_array`, `sum_squares`).<br>• **`17` Jointly Unrunnable / Truncated Completions:** On long-docstring prompts (`numerical_letter_grade`, `valid_date`, `eat`, `hex_key`), both copy the prompt's 250–300 token docstring back into their output and hit `SyntaxError` (unterminated triple-quoted string or expression) at the `512`-token cap. | **Both Fail — Divergent Bugs or One Unrunnable: `110` (`67.07%`)**<br>• **`65` Both Callable, Different Buggy Logic:** Both write syntactically valid functions that fail on different edge cases, operators, or type assumptions (`below_threshold`, `match_parens`, `sum_squares` #142).<br>• **`28` Only RLM Callable vs. `17` Only Base Callable:** One model writes a runnable (though buggy) Python function while the other emits usage-only code, prose, or truncated syntax. |
+| **Do Badly** *(Failed tests, unrunnable wrappers, truncation)* | **Both Fail — Same Bug or Same Structural Trap: `37` (`22.56%`)**<br>• **`20` Functionally Equivalent Buggy Functions** (`7` AST-identical), including implementations that match a common reading of the function name but violate the docstring (`right_angle_triangle`, `unique_digits`, `largest_smallest_integers`, `all_prefixes`, `sort_array`, `sum_squares`).<br>• **`17` Jointly Unrunnable / Truncated Completions:** On long-docstring prompts (`numerical_letter_grade`, `valid_date`, `eat`, `hex_key`), both copy the prompt's 250–300 token docstring back into their output and hit `SyntaxError` (unterminated triple-quoted string or expression) at the `512`-token cap. | **Both Fail — Divergent Bugs or One Unrunnable: `110` (`67.07%`)**<br>• **`65` Both Callable, Different Buggy Logic:** Both write syntactically valid functions that fail on different edge cases, operators, or type assumptions (`below_threshold`, `match_parens`, `sum_squares` #142).<br>• **`28` Only RLM Callable vs. `17` Only Base Callable:** One model writes a runnable (though buggy) Python function while the other emits usage-only code, prose, or truncated syntax. |
 
 ### 2.3 Concrete `HumanEval` Code Comparisons Across All Four Quadrants
 
@@ -150,7 +152,7 @@ def sum_to_n(n: int):
 
 #### Quadrant 2A: RLM Passes / Base Fails (`13` problems)
 
-**Pattern 1 (`12 / 13` cases): Base assumes the function already exists and writes a usage demo or prose walkthrough, while RLM implements it (`HumanEval/13` `greatest_common_divisor`):**
+**Pattern 1 (`12 / 13` cases): Base writes a usage demo or prose walkthrough without defining the function, while RLM implements it (`HumanEval/13` `greatest_common_divisor`):**
 
 ```python
 # Base spark-d24 (first fenced block -> NameError: 'greatest_common_divisor' is not defined):
@@ -189,7 +191,7 @@ def string_sequence(n: int) -> str:
 
 #### Quadrant 2B: Base Passes / RLM Fails (`1` problem — `HumanEval/55` `fib`)
 
-Here RLM's `"Here's a more concise version"` refactoring prior backfires into self-recursion:
+RLM introduces its answer as a more concise version and then calls `fib(n)` recursively with the same argument.
 
 ```python
 # Base spark-d24 (PASSED):
@@ -210,7 +212,7 @@ def fib(n: int):
 
 #### Quadrant 3: Both Fail — Identical Semantic Bugs (`20` callable + `17` truncated)
 
-Both models repeatedly **ignore the docstring specification in favor of what the function name sounds like**:
+In these examples both implementations violate the docstring in the same way.
 
 ```python
 # 1. HumanEval/157 (right_angle_triangle): BOTH check valid triangle instead of a^2 + b^2 == c^2!
@@ -253,32 +255,3 @@ def below_threshold(l: list, t: int) -> bool:
 # Base: return 'Yes' if stack else 'No'   # inverted stack-empty condition!
 # RLM : return 'Yes'                      # forgot to check `not stack`!
 ```
-
----
-
-## 3. Strengths, Shortcomings, and Underlying Causes
-
-### 3.1 Model-by-Model Profile
-
-| Aspect | Base `spark-d24` (`step 574`) | RLM `nanochat-rlm` (`step 504`) |
-| --- | --- | --- |
-| **Strengths** | • **Stronger direct factual & terminology recall** on short multiple-choice questions (`ARC-Easy` `+5.13 pp`, `MMLU` `+1.50 pp`), especially lab instruments, basic chemistry definitions, and unit ratios.<br>• **Tighter multiple-choice label calibration**, including non-`A/B/C/D` label sets (`1/2/3/4` vocab mass `0.975` vs. `0.676`). | • **Much stronger code-generation task alignment** (`97.6%` emit `def <entry_point>` vs. `80.5%`), yielding **4× higher `HumanEval` pass rate (`9.76%` vs. `2.44%`)**.<br>• **Cleaner, more concise idiomatic Python** (`mean 272.8` vs. `289.3` tokens) and **~50% fewer degenerate 512-token repetition loops** (`8` vs. `15`).<br>• **Matches or beats Base on compositional / distractor-heavy prompts** (`ARC-Challenge` `-0.25 pp`, `GSM8K` `-0.23 pp`, `ARC-Easy` negation questions `+5.13 pp`). |
-| **Shortcomings** | • **Severe prompt-intent confusion on bare code stubs:** treats `19.5%` of `HumanEval` prompts as existing functions to explain or demo rather than implement.<br>• **Higher repetition-loop rate** on open-ended prose/code explanations (`15 / 164`).<br>• Slightly more vulnerable to surface word-echo distractors on negation/trap MC questions. | • **Weaker surface science memorization & numeric-choice formatting** on easy recall items (`ARC-Easy`), frequently placing gold at **#2** (`71.4%` of misses).<br>• Occasional over-eager `"concise version"` hallucination (e.g., `def fib(n): return fib(n)`). |
-
-**Shared Weaknesses Across Both Models:**
-
-- **Function-name priming over docstring specs on `HumanEval`:** Both repeatedly implement what the function name *sounds* like rather than what the docstring specifies (`right_angle_triangle` checking triangle inequality, `unique_digits` deduplicating via `set(x)`, `largest_smallest_integers` returning `(max, min)`, `all_prefixes` implementing Longest Common Prefix).
-- **Docstring re-copying & `512`-token truncation (`15–20 / 164`):** On long-docstring `HumanEval` prompts (`numerical_letter_grade`, `valid_date`, `eat`, `hex_key`), both re-emit the 250–300 token docstring inside ```` ```python ```` before the body and get cut off at `512` tokens with an unterminated string/block `SyntaxError`.
-- **`SmolTalk` conversational refactoring bias:** Because SFT lacks a code-completion dataset, both treat bare `HumanEval` stubs as user-provided functions to critique or refactor (`"Here's a more concise version..."`).
-- **Shared 1.4B science traps on `ARC-Easy`:** `65.3%` conditional agreement on the exact same wrong distractor via stem-word echoing (`#1672` `desert`), relation inversion (`#1379` `revolves around a planet → star`), and keyword shortcuts (`#1093` `freezes → crystallization`).
-
-### 3.2 Potential Causes Behind the Divergence
-
-1. **Why RLM is 4× stronger on `HumanEval` (`9.76%` vs. `2.44%`):**
-   - **Different row-length caps (`2,048` vs. `4,092` tokens) under the *same* uncropped SFT packer (pre-[Issue #2](https://github.com/ifsheldon/nanochat/issues/2)):** **Both** checkpoints used the uncropped `sft_data_loader_bos_bestfit` packer before Issue #2 was fixed, so **both** suffered from 100-slot buffer clogging (in RLM `pretrain-2`, `457` `>4,092`-token early-supervision conversations filled 99/100 buffer slots around update `95 / 504`, raising padding from `0.3%` to `11%` and skipping `3,562` `>4,092`-token delayed-answer chats; see [`RLM_LONG_DOCUMENTS.md`](../RLM-architecture/RLM_LONG_DOCUMENTS.md)). However, the overflow threshold was **`>2,049` tokens** in Base vs. **`>4,093` tokens** in RLM: conversations in the **`2,049–4,092`-token band**—where longer multi-turn and code-heavy `SmolTalk` chats sit (`mean 865` tokens vs. `MMLU` `384` and `GSM8K` `174`)—already overflowed Base's `2,048`-token rows (clogging Base's buffer much earlier and truncating or skipping `>2,048`-token turns), whereas that `2,049–4,092`-token band still fit whole inside RLM's `4`-cycle (`4,092`-token) episodes.
-   - **Pretraining horizon per episode (`4,092` vs. `2,048` text tokens, also pre-[Issue #2](https://github.com/ifsheldon/nanochat/issues/2)):** Although both pretraining runs used the uncropped `dataloader.py` packer, RLM packed `4,092`-token episodes (and supervised `<EOM>` continuations across chunks), exposing the model to longer contiguous source-file and docstring→implementation spans than `2,048`-token Base rows.
-   - **SFT step count & BOS-padding exposure (`574` vs. `504` steps):** Because shorter `2,048`-token rows suffered twice as many row-end gaps and earlier buffer clogging, Base took `574` updates (vs. `504` for RLM) over more heavily padded batches, which can reinforce high-frequency short `SmolTalk` assistant openings (`"The function X takes..."`) over direct code synthesis.
-
-2. **Why Base `spark-d24` leads on `ARC-Easy` (`+5.13 pp`) and `MMLU` (`+1.50 pp`) while tying `ARC-Challenge` and `GSM8K`:**
-   - **Pretraining parameter-update budget & `wte` freezing:** Because `ARC-Easy` never crosses a `1,023`-token boundary, RLM gets zero benefit from latent memory there—while during pretraining RLM had to divide representation capacity between local token prediction and learning a differentiable `512`-slot summary/readout protocol (with `transformer.wte.weight` frozen for the first `90%` of pretraining). Pure single-hop textbook/lexical associations (`ARC-Easy`, `MMLU`) are most sensitive to raw parametric storage, whereas multi-cue distractor rejection (`ARC-Challenge`) and tool-assisted math (`GSM8K`) are nearly tied.
-   - **`+70` extra SFT updates over `MMLU × 3`:** Base SFT's `574` updates (vs. `504`) gave stronger sharpening on single-token multiple-choice formatting—matching the observation that RLM already ranks the gold answer **#2 on `71.4%`** of the questions Base gets right and RLM misses, and loses `~32%` probability mass off digit labels on `1/2/3/4` questions.

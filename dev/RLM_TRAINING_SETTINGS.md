@@ -71,6 +71,22 @@ The final cycle has `[memory][EOM][text]` and uses `L + 1 + M` positions, becaus
 With two cycles there are no intermediate cycles.
 Internal-position counts describe model input work; they are neither extra corpus text nor an RLM FLOP estimate.
 
+### Spark batch accounting by cycle count
+
+These counts use the Spark d24 RLM profile with 1,023 text tokens per chunk and 512 memory slots.
+At device batch 16, each microbatch contains 16 episodes regardless of cycle count.
+
+| Configuration | Text targets per episode | Transformer input positions per episode | Text targets per microbatch | Input positions per microbatch |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary 2,048-token GPT | 2,048 | 2,048 | 32,768 | 32,768 |
+| RLM, two cycles | 2,046 | 1,536 + 1,536 = 3,072 | 32,736 | 49,152 |
+| RLM, three cycles | 3,069 | 1,536 + 2,048 + 1,536 = 5,120 | 49,104 | 81,920 |
+| RLM, four cycles | 4,092 | 1,536 + 2,048 + 2,048 + 1,536 = 7,168 | 65,472 | 114,688 |
+
+On one GPU at a budget of 1,047,552 text targets per update, the two-cycle run accumulates 32 microbatches and the four-cycle run accumulates 16.
+Both make 1,048,576 supervised predictions including EOM, while four cycles process 1,835,008 input positions per update versus 1,572,864 for two cycles, a 16.67% increase.
+Three cycles require a different text budget because 1,047,552 is not divisible by 49,104.
+
 ## Worked four-cycle budgets
 
 These examples use d24, four cycles, and device batch 32.

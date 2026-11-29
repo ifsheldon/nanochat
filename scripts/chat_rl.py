@@ -308,8 +308,8 @@ for step in range(num_steps):
         "lrm": lrm,
     })
 
-    # Master process saves the model once in a while. Skip first step. Save last step.
-    if master_process and ((step > 0 and step % args.save_every == 0) or step == num_steps - 1):
+    # Save the model once in a while across all ranks. Skip first step. Save last step.
+    if (args.save_every > 0 and step > 0 and step % args.save_every == 0) or step == num_steps - 1:
         base_dir = get_base_dir()
         depth = model.config.n_layer
         output_dirname = args.model_tag if args.model_tag else f"d{depth}" # base the model tag on the depth of the base model
@@ -321,10 +321,13 @@ for step in range(num_steps):
             model.state_dict(),
             None, # note: we don't bother to save the optimizer state
             {
+                "step": step,
                 "model_config": model_config_kwargs,
-            }
+            },
+            rank=ddp_rank,
         )
-        print(f"✅ Saved model checkpoint to {checkpoint_dir}")
+        if master_process:
+            print(f"✅ Saved model checkpoint to {checkpoint_dir}")
 
 wandb_run.finish() # wandb run finish
 compute_cleanup()

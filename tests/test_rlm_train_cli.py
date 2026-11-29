@@ -810,6 +810,83 @@ def test_legacy_muon_checkpoint_persists_reconstructed_initial_weight_decay_acro
     assert_state_equal(final_opt, cont_opt)
 
 
+def test_rlm_resume_rejects_wrong_step_milestone_and_repairs_from_numbered_without_latest(
+    training_environment, tmp_path, monkeypatch,
+):
+    from nanochat.rlm_latest import LatestCheckpoint, LatestCheckpointError
+
+    source_dir, source_tokenizer, _ = training_environment
+    init_args = source_arguments(source_dir, source_tokenizer)
+    policy = ("--input-embedding-freeze", "scheduled", "--checkpoint-mode", "sync", "--save-every", "1")
+
+    # 1) Before any milestone is earned (num_iterations=8 -> milestone at 7, stopped at step 2),
+    # a stray valid pretrain-90pct.pt from step 1 on disk must be rejected.
+    before_dir = tmp_path / "wrong-before"
+    run_attempt(arguments(
+        monkeypatch, before_dir, *init_args, *policy, "--num-iterations", "8", "--stop-after-step", "1",
+    ), "step1")
+    store_before = LatestCheckpoint(before_dir / "checkpoints")
+    m1, o1, meta1 = store_before.load(torch.device("cpu"))
+    run_attempt(arguments(
+        monkeypatch, before_dir, *policy, "--num-iterations", "8", "--stop-after-step", "2", "--resume-latest",
+    ), "step2")
+    store_before.preserve_milestone_from_snapshot(1, m1, o1, meta1)
+    with pytest.raises(LatestCheckpointError, match="Unexpected milestone"):
+        run_attempt(arguments(
+            monkeypatch, before_dir, *policy, "--num-iterations", "8", "--resume-latest",
+        ), "reject-stray")
+
+    # 2) At/after an earned milestone boundary (num_iterations=4 -> milestone at 3, stopped at step 4? No, stopped at 3 then 4),
+    # replace pretrain-90pct.pt with a valid bundle from step 2 -> must reject wrong-step milestone.
+    earned_dir = tmp_path / "wrong-earned"
+    run_attempt(arguments(
+        monkeypatch, earned_dir, *init_args, *policy, "--num-iterations", "4", "--stop-after-step", "2",
+    ), "step2")
+    store_earned = LatestCheckpoint(earned_dir / "checkpoints")
+    m2, o2, meta2 = store_earned.load(torch.device("cpu"))
+    run_attempt(arguments(
+        monkeypatch, earned_dir, *policy, "--num-iterations", "4", "--stop-after-step", "3", "--resume-latest",
+    ), "step3")
+    store_earned.milestone_path.unlink()
+    store_earned.preserve_milestone_from_snapshot(2, m2, o2, meta2)
+    with pytest.raises(LatestCheckpointError, match="must preserve update 3, found 2"):
+        run_attempt(arguments(
+            monkeypatch, earned_dir, *policy, "--num-iterations", "4", "--resume-latest",
+        ), "reject-wrong-earned")
+
+    # 3) Resume via --resume-from-step 3 with latest.pt ABSENT:
+    # (a) missing milestone rebuilds atomically from numbered step 3;
+    # (b) existing matching milestone verifies and fsyncs file+dir without latest.pt;
+    # (c) weight-mismatched milestone fails cleanly.
+    store_earned.milestone_path.unlink()
+    store_earned.path.unlink()
+    run_attempt(arguments(
+        monkeypatch, earned_dir, *policy, "--num-iterations", "4", "--stop-after-step", "3", "--resume-from-step", "3",
+    ), "rebuild-from-numbered")
+    assert not store_earned.path.exists()
+    assert store_earned.verify_milestone(3)["step"] == 3
+
+    # Corrupt a weight in pretrain-90pct.pt and ensure --resume-from-step 3 rejects it.
+    mm, mo, mmeta = store_earned._load(torch.device("cpu"), name=store_earned.milestone_path.name)
+    good_mm = deepcopy(mm)
+    next(iter(mm.values())).add_(1.0)
+    store_earned.milestone_path.unlink()
+    store_earned.preserve_milestone_from_snapshot(3, mm, mo, mmeta)
+    with pytest.raises(LatestCheckpointError, match="conflicts"):
+        run_attempt(arguments(
+            monkeypatch, earned_dir, *policy, "--num-iterations", "4", "--resume-from-step", "3",
+        ), "reject-weight-mismatch")
+
+    # Restore matching milestone with latest.pt still absent and finish step 4 cleanly.
+    store_earned.milestone_path.unlink()
+    store_earned.preserve_milestone_from_snapshot(3, good_mm, mo, mmeta)
+    run_attempt(arguments(
+        monkeypatch, earned_dir, *policy, "--num-iterations", "4", "--resume-from-step", "3",
+    ), "finish-without-latest")
+    assert store_earned.metadata()["step"] == 4
+    assert store_earned.verify_milestone(3)["step"] == 3
+
+
 def test_resume_preserves_cumulative_counts_when_batch_and_cycles_change(training_environment, tmp_path, monkeypatch):
     from nanochat.rlm_latest import LatestCheckpoint
 

@@ -188,7 +188,7 @@ def run(args, attempt, runtime=None):
     )
     from nanochat.tokenizer import get_tokenizer
     from nanochat.training_runtime import check_training_memory
-    from nanochat.rlm_latest import LatestCheckpoint
+    from nanochat.rlm_latest import LatestCheckpoint, LatestCheckpointError
     from nanochat.rlm_distributed import DistributedRuntime, resume_worker_state
     from nanochat.optim_checkpoint import OptimizerStateLayout
 
@@ -311,14 +311,28 @@ def run(args, attempt, runtime=None):
             triton_version = None
         milestone_step = config.milestone_step
         if resuming:
-            if latest_checkpoint.milestone_path.exists():
-                milestone_step = latest_checkpoint.verify_milestone()["step"]
-            elif metadata.get("milestone_checkpoint", False):
-                # Finish the first requested preservation even if the horizon changed.
+            recorded_policy = (metadata.get("run_contract") or {}).get("checkpoint_policy") or {}
+            recorded_milestone = recorded_policy.get("milestone_step")
+            if metadata.get("milestone_checkpoint", False):
+                # Finish the pending or earned boundary at this exact step.
                 milestone_step = step
-            elif milestone_step < step:
-                # A changed horizon cannot recreate a boundary already passed.
-                milestone_step = 0
+                if latest_checkpoint.milestone_exists():
+                    latest_checkpoint.verify_milestone(milestone_step)
+            elif type(recorded_milestone) is int and 0 < recorded_milestone <= step:
+                # Preserve an already-earned milestone boundary and reject wrong-step files.
+                milestone_step = recorded_milestone
+                latest_checkpoint.verify_milestone(milestone_step)
+            else:
+                # No milestone earned yet; compute future planned boundary from resumed config.
+                if milestone_step < step:
+                    milestone_step = 0
+                if latest_checkpoint.milestone_exists():
+                    if milestone_step == step:
+                        latest_checkpoint.verify_milestone(step)
+                    else:
+                        raise LatestCheckpointError(
+                            f"Unexpected milestone checkpoint found before milestone step {milestone_step or 'none'}"
+                        )
         return source, inventory, triton_version, milestone_step
 
     source, inventory, triton_version, milestone_step = runtime.primary(inspect_provenance, "run provenance")
@@ -427,7 +441,13 @@ def run(args, attempt, runtime=None):
     if resuming and milestone_step and step == milestone_step:
         # A stop after rolling publication can leave the required durable
         # copy unfinished. Repair it before any trainable-table forward.
-        runtime.primary(lambda: latest_checkpoint.preserve_milestone(step), "repair milestone")
+        if args.resume_latest:
+            runtime.primary(lambda: latest_checkpoint.preserve_milestone(step), "repair milestone")
+        else:
+            runtime.primary(
+                lambda: latest_checkpoint.preserve_milestone_from_snapshot(step, model_data, optimizer_data, metadata),
+                "repair milestone",
+            )
 
     def prepare_model():
         with torch.device("meta"):

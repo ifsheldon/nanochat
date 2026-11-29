@@ -312,3 +312,41 @@ def test_malformed_bundle_is_rejected_on_read_and_before_replacing_good_save(tmp
     torch.save({"model": model, "optimizer": optimizer, "metadata": metadata}, store.path)
     with pytest.raises(LatestCheckpointError):
         store.metadata()
+
+
+def test_latest_accepts_global_rg_idx_and_preserves_milestone_from_numbered_snapshot(tmp_path, payload, monkeypatch):
+    model, optimizer, metadata = payload
+    metadata = copy.deepcopy(metadata)
+    metadata["dataloader_state_dict"] = {"epoch": 1, "pq_idx": 0, "rg_idx": 1, "global_rg_idx": 5}
+    store = LatestCheckpoint(tmp_path)
+    store.save(model.state_dict(), optimizer.state_dict(), metadata)
+    assert store.metadata()["dataloader_state_dict"]["global_rg_idx"] == 5
+
+    # Rebuild pretrain-90pct.pt from a step-1 numbered snapshot even when latest.pt is at step 2 (not clobbered).
+    store.save(model.state_dict(), optimizer.state_dict(), {
+        **metadata, "step": 2, "text_tokens": metadata["text_tokens"] * 2,
+        "supervised_tokens": metadata["supervised_tokens"] * 2,
+        "internal_positions": metadata["internal_positions"] * 2,
+    })
+    latest_before = store.path.read_bytes()
+    store.preserve_milestone_from_snapshot(1, model.state_dict(), optimizer.state_dict(), metadata)
+    assert store.path.read_bytes() == latest_before
+    assert store.verify_milestone(1)["step"] == 1
+
+    # Existing matching milestone verifies and fsyncs file + directory.
+    synced = []
+    real_fsync = os.fsync
+
+    def record_fsync(fd):
+        synced.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    store.preserve_milestone_from_snapshot(1, model.state_dict(), optimizer.state_dict(), metadata)
+    assert synced == [False, True]
+
+    # Conflicting weights fail cleanly.
+    bad_model = copy.deepcopy(model.state_dict())
+    next(iter(bad_model.values())).add_(1.0)
+    with pytest.raises(LatestCheckpointError, match="conflicts"):
+        store.preserve_milestone_from_snapshot(1, bad_model, optimizer.state_dict(), metadata)

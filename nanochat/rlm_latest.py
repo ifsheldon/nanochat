@@ -44,6 +44,28 @@ def _read_bundle(stream, device, *, metadata_only=False):
     return _bundle(torch.load(source, map_location=device, weights_only=True, mmap=metadata_only))
 
 
+def _states_equal(actual, expected):
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, torch.Tensor):
+        return (
+            actual.dtype == expected.dtype
+            and actual.shape == expected.shape
+            and torch.equal(actual, expected)
+        )
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(_states_equal(actual[k], expected[k]) for k in expected)
+    if isinstance(expected, (list, tuple)):
+        return len(actual) == len(expected) and all(_states_equal(a, e) for a, e in zip(actual, expected))
+    return actual == expected
+
+
+def _read_bundle(stream, device, *, metadata_only=False):
+    # The descriptor pins the verified inode across an atomic path replacement.
+    source = f"/proc/self/fd/{stream.fileno()}" if metadata_only else stream
+    return _bundle(torch.load(source, map_location=device, weights_only=True, mmap=metadata_only))
+
+
 def _metadata(value):
     """Snapshot JSON metadata and validate the state needed to resume an update."""
     try:
@@ -159,6 +181,15 @@ class LatestCheckpoint:
             return self._inspect_latest(directory_fd) is not None
         except OSError as exc:
             raise LatestCheckpointError(f"Cannot inspect latest checkpoint {self.path}: {exc}") from exc
+        finally:
+            os.close(directory_fd)
+
+    def milestone_exists(self):
+        directory_fd = self._directory_fd()
+        try:
+            return self._inspect_file(directory_fd, self.milestone_path.name) is not None
+        except OSError as exc:
+            raise LatestCheckpointError(f"Cannot inspect milestone checkpoint {self.milestone_path}: {exc}") from exc
         finally:
             os.close(directory_fd)
 
@@ -328,6 +359,71 @@ class LatestCheckpoint:
                 published = True
                 os.fsync(directory_fd)
                 return self.milestone_path
+        except Exception as exc:
+            detail = "was published but directory durability could not be confirmed" if published else "was not published"
+            raise LatestCheckpointError(f"Milestone checkpoint {detail}: {exc}") from exc
+        finally:
+            try:
+                if temporary is not None:
+                    os.unlink(temporary, dir_fd=directory_fd)
+            finally:
+                os.close(directory_fd)
+
+    def preserve_milestone_from_snapshot(self, step, model_data, optimizer_data, metadata):
+        """Verify an existing milestone or rebuild it atomically from a numbered snapshot."""
+        if type(step) is not int or step <= 0:
+            raise ValueError("Milestone step must identify a positive completed update")
+        model_data, optimizer_data, metadata = _bundle({
+            "model": model_data, "optimizer": optimizer_data, "metadata": metadata,
+        })
+        if metadata["step"] != step:
+            raise LatestCheckpointError(
+                f"Numbered checkpoint must be update {step} to preserve the milestone, found {metadata['step']}"
+            )
+        directory_fd = self._directory_fd()
+        temporary = None
+        published = False
+        try:
+            self._clear_staging(directory_fd, "pretrain-90pct")
+            if self._inspect_file(directory_fd, self.milestone_path.name) is not None:
+                descriptor = os.open(self.milestone_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+                with os.fdopen(descriptor, "rb") as existing:
+                    status = os.fstat(existing.fileno())
+                    self._require_owned_file(status, self.milestone_path)
+                    existing_model, existing_optimizer, existing_metadata = _read_bundle(
+                        existing, torch.device("cpu"), metadata_only=True,
+                    )
+                    if existing_metadata != metadata:
+                        raise LatestCheckpointError("Existing milestone checkpoint conflicts with numbered metadata")
+                    if not _states_equal(existing_model, model_data) or not _states_equal(existing_optimizer, optimizer_data):
+                        raise LatestCheckpointError("Existing milestone checkpoint conflicts with numbered state")
+                    del existing_model, existing_optimizer
+                    current = self._inspect_file(directory_fd, self.milestone_path.name)
+                    if current is None or _file_identity(current) != _file_identity(status):
+                        raise LatestCheckpointError("Milestone checkpoint changed during verification")
+                    os.fsync(existing.fileno())
+                os.fsync(directory_fd)
+                return self.milestone_path
+            reserve = os.environ.get("NANOCHAT_CHECKPOINT_RESERVE_GB")
+            if reserve is not None:
+                required = positive_gb(reserve, "NANOCHAT_CHECKPOINT_RESERVE_GB")
+                required += 1.05 * (_tensor_bytes(model_data) + _tensor_bytes(optimizer_data))
+                required += len(json.dumps(metadata).encode("utf-8"))
+                filesystem = os.fstatvfs(directory_fd)
+                if filesystem.f_bavail * filesystem.f_frsize < required:
+                    raise LatestCheckpointError("Insufficient disk space for retained milestone and configured free-space reserve")
+            name = f".pretrain-90pct.{uuid4().hex}.tmp"
+            descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+            temporary = name
+            with os.fdopen(descriptor, "wb") as target:
+                torch.save({"model": model_data, "optimizer": optimizer_data, "metadata": metadata}, target)
+                target.flush()
+                os.fsync(target.fileno())
+            _publish_no_replace(directory_fd, temporary, self.milestone_path.name)
+            temporary = None
+            published = True
+            os.fsync(directory_fd)
+            return self.milestone_path
         except Exception as exc:
             detail = "was published but directory durability could not be confirmed" if published else "was not published"
             raise LatestCheckpointError(f"Milestone checkpoint {detail}: {exc}") from exc

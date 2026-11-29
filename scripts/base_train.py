@@ -398,7 +398,7 @@ def get_weight_decay(it):
 if not resuming:
     step = 0
     val_bpb = None # will be set if eval_every > 0
-    min_val_bpb = float("inf")
+    min_val_bpb = None
     smooth_train_loss = 0 # EMA of training loss
     total_training_time = 0 # total wall-clock time of training
 else:
@@ -406,6 +406,8 @@ else:
     loop_state = meta_data["loop_state"]
     val_bpb = meta_data["val_bpb"]
     min_val_bpb = loop_state["min_val_bpb"]
+    if min_val_bpb is not None and not math.isfinite(min_val_bpb):
+        min_val_bpb = None
     smooth_train_loss = loop_state["smooth_train_loss"]
     total_training_time = loop_state["total_training_time"]
 
@@ -433,7 +435,7 @@ while True:
         with disable_fp8(model):
             val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
-        if val_bpb < min_val_bpb:
+        if min_val_bpb is None or val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
         wandb_run.log({
             "step": step,
@@ -605,7 +607,7 @@ while True:
 # print a few more stats
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")
 print0(f"Total training time: {total_training_time/60:.2f}m")
-if val_bpb is not None:
+if min_val_bpb is not None:
     print0(f"Minimum validation bpb: {min_val_bpb:.6f}")
 
 # cleanup

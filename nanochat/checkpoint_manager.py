@@ -110,7 +110,7 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
     if rank == 0:
         def write_meta(name):
             with open(name, "w", encoding="utf-8") as f:
-                json.dump(meta_data, f, indent=2)
+                json.dump(meta_data, f, indent=2, allow_nan=False)
         _atomic_write(meta_path, write_meta)
         logger.info(f"Published complete checkpoint at step {step}: {root}")
 

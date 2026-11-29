@@ -63,3 +63,9 @@ def test_disk_reserve_failure_retains_previous_checkpoint(tmp_path, monkeypatch)
     with pytest.raises(RuntimeError, match="reserve"):
         save_checkpoint(tmp_path, 2, {}, {}, {"step": 2})
     assert find_last_step(tmp_path, load_optimizer=True) == 1
+
+
+def test_save_checkpoint_rejects_nonfinite_metadata(tmp_path):
+    with pytest.raises(ValueError):
+        save_checkpoint(tmp_path, 1, {"x": torch.ones(1)}, None, {"step": 1, "val_loss": float("nan")})
+    assert not (tmp_path / "meta_000001.json").exists()

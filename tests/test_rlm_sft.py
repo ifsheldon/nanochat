@@ -250,3 +250,20 @@ def test_invalid_update_fails_before_forward_or_optimizer_step(invalid):
     with pytest.raises(ValueError, match=error):
         sft_update(model, forbidden_forward, optimizer, iter(batches), 0,
                    episode_mix=parse_episode_mix('2x2:2,3x1:1'), loss_config=configured_loss('microbatch'))
+
+
+def test_update_rejects_nonfinite_state_after_optimizer_step():
+    model = small_model()
+    batches = mixed_batches()
+
+    class CorruptingOptimizer(torch.optim.SGD):
+        def step(self, closure=None):
+            result = super().step(closure)
+            with torch.no_grad():
+                model.summary_embedding.fill_(float('nan'))
+            return result
+
+    optimizer = CorruptingOptimizer(model.parameters(), lr=0.05)
+    with pytest.raises(FloatingPointError, match='Non-finite model or optimizer state'):
+        sft_update(model, model.forward_cycle, optimizer, iter(batches), 0,
+                   episode_mix=parse_episode_mix('2x2:2,3x1:1'), loss_config=configured_loss('global-token'))

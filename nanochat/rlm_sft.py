@@ -5,7 +5,7 @@ import time
 
 import torch
 
-from nanochat.rlm_training import require_finite_gradients, synchronize
+from nanochat.rlm_training import require_finite_gradients, require_finite_state, synchronize
 from nanochat.sft_training import LossWeighting, SFTLossConfig
 from nanochat.training_runtime import require_finite_loss
 
@@ -120,6 +120,7 @@ def sft_update(model, forward_cycle, optimizer, loader, step, *, episode_mix, lo
     require_finite_gradients(model, step)
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
+    require_finite_state(model, optimizer, step)
     synchronize(device)
     elapsed = time.monotonic() - started
     total_sum = sum(sums.sum() for sums in cycle_sums.values())

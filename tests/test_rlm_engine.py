@@ -247,6 +247,44 @@ def test_predict_next_logits_matches_individual_prompts_across_chunk_boundaries(
         assert int(batched[idx].argmax().item()) == ref_top1
 
 
+def test_rlm_engine_streaming_retains_no_per_row_history_across_rollovers():
+    model = active_tiny_rlm()
+    tokenizer = ToyChatTokenizer()
+    with torch.no_grad():
+        model.lm_head.weight[:55].normal_(std=1.5)
+        model.lm_head.weight[55:].zero_()
+    prompt = [(i * 5 + 2) % 50 for i in range(64)]
+
+    gen = RLMEngine(model, tokenizer).generate(
+        prompt, num_samples=3, max_tokens=100, temperature=0.8, top_k=10, seed=99,
+    )
+    stream_cols = []
+    stream_masks = []
+    max_chunk_len_seen = 0
+    for col, mask_col in gen:
+        stream_cols.append(col)
+        stream_masks.append(mask_col)
+        inner_gen = gen.gi_frame.f_locals["gen"]
+        frame_locals = inner_gen.gi_frame.f_locals
+        for state in frame_locals["row_states"]:
+            assert not hasattr(state, "current_tokens")
+            assert len(state.forced_tokens) == 0
+            assert len(state.python_expr_tokens) == 0
+        max_chunk_len_seen = max(max_chunk_len_seen, max(len(c) for c in frame_locals["chunk_tokens"]))
+
+    assert len(stream_cols) == 100
+    assert max_chunk_len_seen <= model.config.text_length
+
+    batch_seqs, batch_masks = RLMEngine(model, tokenizer).generate_batch(
+        prompt, num_samples=3, max_tokens=100, temperature=0.8, top_k=10, seed=99,
+    )
+    for row_idx in range(3):
+        expected_tokens = prompt + [col[row_idx] for col in stream_cols]
+        expected_masks = [0] * len(prompt) + [m[row_idx] for m in stream_masks]
+        assert batch_seqs[row_idx] == expected_tokens
+        assert batch_masks[row_idx] == expected_masks
+
+
 def test_rlm_engine_calculator_rejects_oversized_and_preserves_batch_parity():
     class CommaToyTokenizer(ToyChatTokenizer):
         CHARS = ToyChatTokenizer.CHARS + ",'abcount"

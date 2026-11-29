@@ -433,6 +433,11 @@ def test_engine_calculator_tool_valid_and_rejected_expressions():
     assert batch_masks[0][len(prompt):] == out_masks
 
 
+def test_row_state_omits_current_tokens():
+    state = RowState()
+    assert not hasattr(state, "current_tokens")
+
+
 def test_use_calculator_preserves_triple_quoted_strings():
     assert use_calculator("'''don't 1,000'''.count(',')") == "1"
     assert use_calculator('"""a "quote" 1,000""".count(",")') == "1"

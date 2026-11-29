@@ -237,7 +237,7 @@ class RLMEngine:
             memory = memory.expand(num_samples, -1, -1).clone()
 
         # 3) Intra-cycle decoding with calculator tool state and chunk rollover.
-        row_states = [RowState(list(tokens)) for _ in range(num_samples)]
+        row_states = [RowState() for _ in range(num_samples)]
         chunk_tokens = [remainder.copy() for _ in range(num_samples)]
         num_generated = 0
         while True:
@@ -261,7 +261,6 @@ class RLMEngine:
                 token_masks.append(0 if is_forced else 1)
                 next_token = state.forced_tokens.popleft() if is_forced else sampled_tokens[i]
                 token_column.append(next_token)
-                state.current_tokens.append(next_token)
                 chunk_tokens[i].append(next_token)
                 if next_token == assistant_end or next_token == bos:
                     state.completed = True

@@ -5,6 +5,7 @@ from dataclasses import asdict
 import hashlib
 import json
 import logging
+import math
 from pathlib import Path
 import sys
 from threading import Event
@@ -728,6 +729,43 @@ def test_resume_preserves_cumulative_counts_when_batch_and_cycles_change(trainin
         result = json.loads((attempt / "result.json").read_text())
         assert (result["text_tokens"], result["supervised_tokens"]) == counts[:2]
         assert result["attempt_updates"] == 1
+
+
+def test_resume_preserves_saved_optimizer_hyperparameters_and_initial_decay(
+    training_environment, tmp_path, monkeypatch,
+):
+    from nanochat.rlm_latest import LatestCheckpoint
+
+    output_dir = tmp_path / "resume-hyperparams"
+    run_attempt(arguments(monkeypatch, output_dir, "--stop-after-step", "2"), "original")
+    latest = LatestCheckpoint(output_dir / "checkpoints")
+    _, saved_optimizer, saved_metadata = latest.load(torch.device("cpu"))
+    saved_muon = [group for group in saved_optimizer["param_groups"] if group["kind"] == "muon"]
+    assert saved_muon
+
+    resumed_attempt = run_attempt(arguments(
+        monkeypatch, output_dir, "--resume-latest",
+        "--total-batch-token-size", "32",
+        "--weight-decay", "0.9", "--embedding-lr", "0.8", "--matrix-lr", "0.1",
+    ), "resumed")
+    _, resumed_optimizer, resumed_metadata = latest.load(torch.device("cpu"))
+    resumed_muon = [group for group in resumed_optimizer["param_groups"] if group["kind"] == "muon"]
+    assert len(resumed_muon) == len(saved_muon)
+    # Last update ran at step = resumed_metadata["step"] - 1 (= 3 of 4).
+    schedule_factor = 0.5 * (1 + math.cos(math.pi * (resumed_metadata["step"] - 1) / 4))
+    for saved_group, resumed_group in zip(saved_muon, resumed_muon):
+        assert resumed_group["initial_weight_decay"] == pytest.approx(saved_group["initial_weight_decay"])
+        assert resumed_group["weight_decay"] == pytest.approx(saved_group["initial_weight_decay"] * schedule_factor)
+        assert resumed_group["initial_lr"] == pytest.approx(saved_group["initial_lr"])
+
+    invocation_config = json.loads((resumed_attempt / "invocation.json").read_text())["contract"]["training_config"]
+    saved_config = saved_metadata["training_config"]
+    resumed_config = resumed_metadata["training_config"]
+    for key in ("embedding_lr", "unembedding_lr", "matrix_lr", "scalar_lr", "weight_decay"):
+        assert invocation_config[key] == saved_config[key]
+        assert resumed_config[key] == saved_config[key]
+    assert invocation_config["total_batch_size"] == 32
+    assert resumed_config["total_batch_size"] == 32
 
 
 def test_sync_and_async_save_identical_training_state_for_each_update(training_environment, tmp_path, monkeypatch):

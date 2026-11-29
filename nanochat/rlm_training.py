@@ -142,6 +142,9 @@ def build_optimizer(model, config):
         scalar_lr=config.scalar_lr * batch_scale,
         weight_decay=decay,
     )
+    for group in optimizer.param_groups:
+        if group["kind"] == "muon":
+            group["initial_weight_decay"] = decay
     return optimizer, decay
 
 
@@ -151,7 +154,7 @@ def apply_schedule(optimizer, config, step, initial_decay):
         group["lr"] = group["initial_lr"] * multiplier
         if group["kind"] == "muon":
             group["momentum"] = config.muon_momentum(step)
-            group["weight_decay"] = initial_decay * 0.5 * (
+            group["weight_decay"] = group.get("initial_weight_decay", initial_decay) * 0.5 * (
                 1 + math.cos(math.pi * step / config.num_iterations)
             )
     return multiplier

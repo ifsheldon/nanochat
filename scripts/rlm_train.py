@@ -11,12 +11,13 @@ Training output defaults to <run>/train. See dev/spark-training/SPARK_RLM.md for
 """
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -234,6 +235,15 @@ def run(args, attempt, runtime=None):
         return metadata, step
 
     metadata, step = runtime.primary(admit_checkpoint, "checkpoint admission")
+    if resuming:
+        saved_training_config = metadata.get("training_config", {})
+        restored_hyperparams = {
+            name: saved_training_config[name]
+            for name in ("embedding_lr", "unembedding_lr", "matrix_lr", "scalar_lr", "weight_decay")
+            if name in saved_training_config
+        }
+        if restored_hyperparams:
+            config = replace(config, **restored_hyperparams)
 
     def prepare_initialization():
         initializer = None
@@ -411,6 +421,15 @@ def run(args, attempt, runtime=None):
                 optimizer_data, runtime.rank, runtime.world_size,
             )
             optimizer.load_state_dict(local_optimizer)
+            muon_initial_decays = [
+                group["initial_weight_decay"]
+                for group in optimizer.param_groups
+                if group["kind"] == "muon" and "initial_weight_decay" in group
+            ]
+            if muon_initial_decays:
+                decay = muon_initial_decays[0]
+            elif (saved_batch := metadata["training_config"].get("total_batch_size")) is not None:
+                decay = decay * math.sqrt(saved_batch / config.total_batch_size)
         worker_state = None if metadata is None else resume_worker_state(metadata, runtime.rank, runtime.world_size)
         if worker_state is not None:
             restore_rng(worker_state["rng_state"], device)

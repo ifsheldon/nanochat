@@ -19,7 +19,7 @@ RLM reuses a GPT backbone across bounded text chunks and passes learned memory b
 | `model_profiles/` | Commented JSONC RLM architecture profiles and their schema/usage guide; `rlm-d24-c1023-m512.jsonc` is a reference profile selected explicitly. |
 | `tasks/` | Task datasets and evaluation adapters, including ARC, GSM8K, HumanEval, MMLU, and SmolTalk. |
 | `tests/` | Pytest coverage for models, data loading, training, checkpoints, resource limits, and launchers. |
-| `dev/` | Documentation index and shared references; `spark-training/` and `h100-training/` hold training guides, implementation plans, and experiment records, while `RLM-architecture/` holds model design and architectural analysis. |
+| `dev/` | Documentation index and shared references. `spark-training/` and `h100-training/` hold training guides and experiment records. `RLM-architecture/` holds model design and architectural analysis. |
 | `assets/h100-seed/` | Supplied H100 initialization embedding and tokenizer; binaries use Git LFS, with checksums in `manifest.json`. |
 | `training_run/` | Ignored run outputs: checkpoints, tokenizers, logs, reports, and caches; the default run is `pretrain-1`. |
 | `datasets/` | Ignored shared downloads for pretraining, task datasets, and evaluation. |
@@ -49,7 +49,7 @@ RLM reuses a GPT backbone across bounded text chunks and passes learned memory b
 - [RLM design](dev/RLM-architecture/RLM_DESIGN.md) and [memory-boundary analysis](dev/RLM-architecture/SPARK_RLM_DOCUMENT_BOUNDARIES.md): terminology (document, episode, chunk, cycle, handoff), architecture, and supporting research.
 - [Long documents and conversations](dev/RLM-architecture/RLM_LONG_DOCUMENTS.md): how the pretraining and SFT packers treat text longer than an episode, and the resulting decisions.
 - [SFT loss weighting](dev/RLM-architecture/RLM_SFT_LOSS_WEIGHTING.md): the two implemented objectives, measured weighting tradeoffs, and remaining model-quality comparison.
-- [Development documentation index](dev/README.md): hardware-specific implementation plans and experiment records, alongside the workflow guides.
+- [Development documentation index](dev/README.md) for hardware-specific workflows and experiment records.
 - [Spark d24](dev/spark-training/SPARK_D24.md) and [small Spark experiments](dev/spark-training/SPARK.md): base-model workflows.
 - [Project storage](dev/PROJECT_STORAGE.md): artifact locations, dataset sharing, and path overrides.
 - [README](README.md): broader project background and the original training pipelines.

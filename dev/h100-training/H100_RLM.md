@@ -1,13 +1,16 @@
 # RLM pretraining on 1, 2, or 4 H100 GPUs
 
-Use the supplied files on the merged `rlm` branch to start a fresh pretraining run.
-The initialization embedding and matching tokenizer are provided in `assets/h100-seed/` and downloaded through Git LFS during setup.
-The launcher installs the Python environment, downloads the dataset, checks capacity, benchmarks attention, and starts training with the faster supported backend.
-Select the number of GPUs explicitly with `--num-gpus 1`, `--num-gpus 2`, or `--num-gpus 4` for every launch, including resume.
-Every launch also requires `--model-profile PATH`; there is no default profile, including on resume.
-Fresh launches require `--total-batch-token-size`, the number of real-text targets across all GPUs per optimizer update; resume restores the saved budget when this option is omitted.
-The [training settings reference](../RLM_TRAINING_SETTINGS.md) explains episodes, accumulation, token counts, and every trainer/launcher option.
-The [H100 implementation plan](H100_MULTI_GPU_PLAN.md) records the distributed execution and checkpoint design, completed tasks, and validation results.
+The launcher prepares the environment and dataset, selects a fitting batch size and attention backend, then starts training.
+Each launch requires `--num-gpus` and `--model-profile`.
+Fresh runs also require a seed bundle and `--total-batch-token-size`, the number of real-text targets per optimizer update across all GPUs.
+The [training settings reference](../RLM_TRAINING_SETTINGS.md#h100-launcher-options-and-fixed-recipe) lists the fixed recipe and launcher options.
+
+## Validation
+
+The model card records three completed pretraining runs of 5,574 updates each on a single H100 NVL. [Model card and run artifacts](https://huggingface.co/rlm-exps/nanochat-rlm)
+CPU tests using Gloo exercised optimizer-state repartitioning across one, two, and four workers and checkpoint resume after changing the worker count. [Distributed training tests](../../tests/test_rlm_distributed_training.py)
+A single GB10 CUDA smoke run exercised asynchronous checkpoint publication and pinned staging.
+Validation on two or four physical H100s remains open for NCCL execution, capacity, throughput, and checkpoint resume across GPU counts.
 
 ## Requirements
 
@@ -42,32 +45,20 @@ bash runs/runh100_rlm.sh \
 ```
 
 For an existing checkout, run `git lfs install`, `git fetch origin`, `git switch rlm`, `git pull --ff-only`, and `git lfs pull` before launching.
-The launcher selects the first requested number of visible GPUs, in visibility order.
-Use `CUDA_VISIBLE_DEVICES` to choose their physical device indices or GPU UUIDs; for example:
+The launcher uses the first requested number of visible GPUs.
+Set `CUDA_VISIBLE_DEVICES` to select physical device indices or GPU UUIDs.
 
 ```bash
 CUDA_VISIBLE_DEVICES=2,3 bash runs/runh100_rlm.sh \
     --num-gpus 2 --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
     --total-batch-token-size 1047552 \
     --assets assets/h100-seed --run-name pretrain-2gpu
-
-CUDA_VISIBLE_DEVICES=0,1,2,3 bash runs/runh100_rlm.sh \
-    --num-gpus 4 --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
-    --total-batch-token-size 1047552 \
-    --assets assets/h100-seed --run-name pretrain-4gpu
 ```
 
 Run the script directly, outside `torchrun` or another distributed worker environment.
-It starts one worker per selected GPU through `torch.distributed.run` for two or four GPUs; dataset preparation runs once.
-A selected GPU partition or a different accelerator is rejected.
-Every recurrent episode and its four-cycle gradient path stays on its assigned GPU.
-The existing distributed optimizer averages gradients and partitions optimizer state across workers.
-
-The launcher uses `uv.lock` and Python 3.10.21 to install the required environment automatically.
-The GPU extra selects PyTorch 2.14.1+cu126 on this Linux x86-64 host; the same lockfile selects PyTorch 2.14.1+cu132 on Linux ARM64 for DGX Spark.
-It verifies the supplied files and installs their tokenizer, then downloads 170 training shards and one validation shard, approximately 15.7 GB in total.
-Existing dataset files are reused and verified.
-No separate dataset transfer is needed.
+It starts one worker per GPU on multi-GPU launches and keeps each complete recurrent episode on its assigned worker.
+The launcher installs the locked Python environment, verifies the seed bundle, and installs its tokenizer.
+Dataset preparation runs once, downloading any missing shards and verifying all 170 training shards and the validation shard, approximately 15.7 GB total.
 
 The default locations are:
 
@@ -81,18 +72,9 @@ Use `--output-dir /path/to/run` or `--datasets-dir /path/to/datasets` if those f
 Explicit cache-directory environment settings remain honored.
 Use `bash runs/runh100_rlm.sh --help` for the available options.
 
-The model architecture comes from a seven-field [JSONC profile](../../model_profiles/README.md), selected explicitly with required `--model-profile PATH`.
-The bundled reference `model_profiles/rlm-d24-c1023-m512.jsonc` specifies 24 layers, width 1536, 12 query and KV heads, 1023 text tokens, 512 memory tokens, and exactly one EOM token.
-The launcher preserves the original document as `OUTPUT/model-profile.jsonc` before probing and passes that same copy through capacity selection, attention selection, and training.
-The supplied initialization embedding requires width 1536 and its matching tokenizer; a different width requires a compatible asset bundle.
-The bundled profile with 511 text tokens and 128 memory slots uses the same backbone and can launch with a compatible 1,046,528-text-target budget:
-
-```bash
-bash runs/runh100_rlm.sh \
-    --num-gpus 2 --model-profile model_profiles/rlm-d24-c511-m128.jsonc \
-    --total-batch-token-size 1046528 \
-    --assets assets/h100-seed --run-name pretrain-c511-m128-2gpu
-```
+Fresh H100 runs require an initialization bundle with a 32,768 × 1,536 embedding table and its matching tokenizer.
+For the smaller text and memory profile, substitute `--model-profile model_profiles/rlm-d24-c511-m128.jsonc --total-batch-token-size 1046528` and choose a new run name.
+The [model profile guide](../../model_profiles/README.md) defines the architecture fields.
 
 ## Automatic capacity selection
 
@@ -105,17 +87,9 @@ The accumulation counts below apply to the reference d24 profile's 1023 text tok
 | 2 | 32 | 8 / 4 / 2 | Frozen | Batch 32; input embedding frozen for all 5574 updates |
 | 3 | 16 | 16 / 8 / 4 | Trainable | Batch 16; frozen for updates 1–5016, trainable for 5017–5574 |
 
-After a successful capacity probe, the launcher benchmarks attention for the selected recipe as described below.
-Production then starts fresh from the supplied initialization; probe updates are discarded.
-Every recipe uses 5574 optimizer updates and the explicitly selected global text-target budget.
-The 1,047,552 budget above gives 256 complete four-cycle episodes and 1,048,576 supervised predictions per update with the reference d24 profile.
-Increasing GPU count reduces accumulation per worker and keeps this global batch unchanged.
-Accumulation is `total_batch_token_size / (device_batch_size * 4 * text_length * num_gpus)` and must be a positive integer.
-Fresh launches validate the batch-32 recipe before GPU setup, so the budget must be divisible by `32 * 4 * text_length * num_gpus`; the batch-16 fallback then also divides evenly.
-With `rlm-d24-c511-m128.jsonc` and a 1,046,528 budget, each update contains 512 episodes and 1,048,576 predictions; device batch 32 accumulates 16 / 8 / 4 microbatches on 1 / 2 / 4 GPUs, and device batch 16 uses twice those counts.
-The text budget excludes the extra EOM predictions and memory/summary positions, and is passed unchanged to capacity probes, attention probes, and training.
-Changing that budget changes total training text across the fixed 5574-update horizon.
-The remaining training settings are configured by the launcher.
+After selecting a recipe, the launcher benchmarks attention and starts production from the seed bundle with a 5,574-update horizon.
+A fresh budget must be divisible by `32 * 4 * text_length * num_gpus` for the first recipe.
+The [worked four-cycle budgets](../RLM_TRAINING_SETTINGS.md#worked-four-cycle-budgets) give the episode counts, predictions, and accumulation for each example profile.
 
 Only a CUDA out-of-memory result advances to the next recipe.
 Other failures stop the launcher for diagnosis.
@@ -123,25 +97,12 @@ If all three recipes run out of memory, it prints a warning and exits without st
 
 ## Automatic attention selection
 
-For the selected recipe, the launcher compares PyTorch SDPA with FlashAttention 3 loaded through Hugging Face `kernels`.
-Each backend runs in its own subprocess with the same model, data, batch size, accumulation, activation checkpointing, and optimizer settings.
-Scheduled-freeze recipes use trainable input embeddings during the comparison, matching the capacity probe's more demanding phase; the permanently frozen recipe keeps them frozen.
-
-Each backend warms up for at most five full optimizer updates until all workers complete an update without compilation, then measures exactly one further update without compilation.
-Workers make the warmup decision together, and the reported update duration is the slowest worker's duration.
-The measurement includes forward, backward, optimizer work, and training health checks, with CUDA synchronization around the timed update.
-Compilation and checkpoint disk writes are excluded; optimizer state, local checkpoint staging buffers, and the coordinator's complete optimizer staging buffers are already resident.
-The launcher chooses the faster successful backend, using SDPA for a tie, and records the measurements and selection in `selected-recipe.json`.
-The comparison is one steady update for the selected recipe, not a full-run throughput measurement.
-
-If FlashAttention cannot load or fails during compilation or execution, runs out of memory, or its subprocess crashes, the launcher records the failure and proceeds with SDPA.
-A failed SDPA probe stops the launcher for diagnosis.
-SDPA can itself use PyTorch's built-in flash attention kernels, so this comparison selects between PyTorch's attention implementation and the separate Hugging Face kernel.
-
-To probe a backend separately for the 1,047,552-budget example, run `uv run --no-sync python -m scripts.rlm_train --model-profile OUTPUT/model-profile.jsonc --total-batch-token-size 1047552 --mode attention-probe` with the same remaining training arguments and a fresh output directory, setting `NANOCHAT_ATTENTION_IMPL=sdpa` or `NANOCHAT_ATTENTION_IMPL=fa3` explicitly.
-For another recipe, pass its chosen text budget instead; the direct trainer requires this option even when the H100 launcher would restore it on resume.
-Use `--input-embedding-freeze none` or `--input-embedding-freeze permanent`; scheduled freezing is not supported by this probe.
-Retain the full training horizon in `--num-iterations` because it controls the learning-rate schedule, not the number of compilation warmup updates.
+For the selected recipe, the launcher benchmarks PyTorch SDPA and the Hugging Face FlashAttention 3 kernel in separate subprocesses using the same data and training settings.
+Scheduled-freeze recipes benchmark the more demanding trainable phase, and the permanently frozen recipe keeps the embedding frozen.
+After at most five warmup updates, each backend is timed for one compilation-free update with optimizer state and checkpoint staging resident.
+The launcher compares the slowest worker's update duration and writes both results and the selected backend to `selected-recipe.json`.
+A faster successful FA3 probe selects FA3, and a tie or failed FA3 probe selects SDPA.
+A failed SDPA probe stops the launch.
 
 ## Monitor the run
 
@@ -163,16 +124,15 @@ Retain the full training horizon in `--num-iterations` because it controls the l
 Confirm production reaches update 2 and publishes both `latest.pt` and a numbered checkpoint before leaving it unattended.
 The capacity probe checks one update; continue watching for later memory, driver, or storage failures.
 
-`latest.pt` is saved after every optimizer update for interruption recovery.
-The coordinator owns shared run artifacts and writes one model plus the complete optimizer state, so checkpoints can resume with any supported GPU count.
-Each worker stages its local optimizer state on the CPU; the coordinator gathers those tensors and writes the snapshot asynchronously while the next forward/backward runs.
-All workers wait for that snapshot before updating parameters, and a required milestone must finish before the input embedding unfreezes.
-Worker diagnostics use separate files; update losses average across workers, CUDA memory reports the largest per-worker usage, and throughput uses the global text batch and slowest-worker duration.
-Numbered checkpoints are saved at update 2, every 10 updates, and the final or explicitly paused update; the latest 4 numbered checkpoints are retained.
-`pretrain-90pct.pt` preserves the complete update-5016 state separately from numbered-checkpoint retention.
-For recipes that unfreeze the input embedding, this checkpoint is saved before update 5017 begins.
-It is also saved for the permanently frozen recipe.
-Keep these files in the run directory so the launcher can resume from them.
+The coordinator attempts to publish `latest.pt` after every optimizer update.
+Ordinary save failures warn and retry on later updates, so the durable checkpoint can lag training.
+The coordinator gathers CPU-staged worker optimizer states into a single portable checkpoint.
+All workers wait for the pending save before the next optimizer update can mutate the parameters.
+Loss averages across workers, CUDA memory reports the largest per-worker value, and throughput uses the global text batch and slowest-worker duration.
+
+The launcher requests numbered checkpoints at update 2, every 10 updates, and the final update, retaining the four newest.
+Both freeze policies require a separate `pretrain-90pct.pt` at update 5016.
+Publication must finish before update 5017, when the scheduled policy unfreezes the embedding.
 
 ## Resume after interruption
 
@@ -184,21 +144,19 @@ bash runs/runh100_rlm.sh \
     --model-profile training_run/pretrain-1/train/checkpoints/model-profile.jsonc
 ```
 
-If the original launch used `--output-dir`, use that same option and path when resuming.
-The command omits `--total-batch-token-size` to restore the saved recipe's budget; supplying the same value explicitly is allowed, and a different value is rejected.
-The launcher uses the saved dataset directory by default; pass `--datasets-dir` to select a different location.
-Resume restores the selected recipe and attention backend, model, complete optimizer state, data-loader position, and random state, then continues the original 5574-update budget.
-The requested GPU count may differ from the saved count: transitions between 1, 2, and 4 GPUs repartition optimizer moments and recompute accumulation while preserving the global batch.
-For example, the command above resumes the one-GPU example on four GPUs.
-At the same count, each worker restores its own saved loader cursor and RNG state.
-At a changed count, workers repartition data from the earliest saved row-group cursor and reuse saved RNG states deterministically.
-Data continuation remains approximate at row-group granularity and does not preserve exact example order when the count changes.
-It skips dataset downloading, capacity and attention probes, and embedding initialization, so `--assets` is not needed.
+For an explicit `--output-dir`, use the original run directory.
+The launcher restores the saved recipe, attention backend, text budget, and dataset directory.
+An explicit `--total-batch-token-size` must match the saved value, and `--datasets-dir` can point to another copy of the data.
+Resume skips downloads, probes, and initialization, so omit `--assets`.
 
-The required `--model-profile PATH` selects the architecture, and the saved recipe selects the training settings.
-Pass `OUTPUT/train/checkpoints/model-profile.jsonc` explicitly to use the saved document, as above; the original source file is then no longer needed, and editing it does not change resume.
-You may instead pass a source profile with the same seven field values as the saved checkpoint profile, whose original comments are retained.
-If the checkpoint directory has no saved profile, pass a profile matching the checkpoint's architecture so the trainer can copy it on its next save.
+The example resumes the one-GPU run on four GPUs.
+The saved budget must divide evenly by `num_gpus * device_batch_size * 4 * text_length` at the requested GPU count.
+The trainer restores the model and repartitions optimizer state across the selected workers.
+At the original count, each worker restores its own loader cursor and RNG state.
+At a different count, workers repartition data from the earliest saved row-group cursor and reuse saved RNG states deterministically, so continuation preserves the global batch but may change example order.
+
+Pass the saved checkpoint profile shown above, or a source profile with the same seven field values.
+If the checkpoint predates saved profiles, supply a matching profile and the trainer will copy it on the next save.
 Resume does not require identical source files, a matching saved command line, or matching tokenizer and dataset hashes.
 Checkpoint state is loaded normally, so model tensors and optimizer state must still be loadable by the selected model.
 

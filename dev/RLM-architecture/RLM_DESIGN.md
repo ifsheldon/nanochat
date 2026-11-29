@@ -2,7 +2,7 @@
 
 This document covers the recurrent model, its data and loss contract, and architectural experiments.
 The [Spark guide](../spark-training/SPARK_RLM.md) records training commands, resource probes, and measured results.
-For H100 training, see the [workflow](../h100-training/H100_RLM.md) and [multi-GPU implementation plan](../h100-training/H100_MULTI_GPU_PLAN.md).
+The [H100 guide](../h100-training/H100_RLM.md) covers GPU selection, checkpoint recovery, and hardware validation.
 
 ## Terminology
 

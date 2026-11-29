@@ -52,7 +52,8 @@ The direct trainer requires `--total-batch-token-size` in every mode, including 
 This budget counts text targets across all GPUs per optimizer update, excluding EOM predictions and memory/summary positions.
 The H100 launcher keeps its four-cycle recipe; accumulation is calculated from the explicit budget, selected profile's `text_length`, device batch, and GPU count.
 The global text batch must be divisible by `device_batch_size * cycles * text_length * num_gpus`.
-Changing the model width requires a matching initialization embedding or fresh initialization through the direct trainer; the supplied H100 embedding has width 1536.
+The H100 launcher requires a 32,768 × 1,536 input embedding table.
+For a different model width, use the direct trainer with a matching embedding or fresh weights.
 
 The separate RLM `--depth`, `--width`, `--head-dim`, `--text-length`, and `--memory-tokens` options have been removed.
 The base GPT trainer's CLI is unchanged.

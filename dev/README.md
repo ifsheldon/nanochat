@@ -1,6 +1,7 @@
 # Development documentation
 
-Training guides, implementation plans, and experiment records are grouped by hardware; recurrent latent memory model design and architectural analysis are kept separately.
+Training guides and experiment records are grouped by hardware.
+The RLM architecture section covers model design and analysis.
 Run commands from the repository root unless a guide says otherwise.
 
 ## Spark training
@@ -13,7 +14,6 @@ Run commands from the repository root unless a guide says otherwise.
 ## H100 training
 
 - [Pretraining on 1, 2, or 4 H100 GPUs with the supplied files](h100-training/H100_RLM.md)
-- [H100 GPU selection implementation plan](h100-training/H100_MULTI_GPU_PLAN.md)
 
 ## RLM architecture
 

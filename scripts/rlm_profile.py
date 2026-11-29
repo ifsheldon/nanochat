@@ -13,8 +13,47 @@ import os
 from pathlib import Path
 import sys
 import time
+from uuid import uuid4
 
 from nanochat.paths import configure_runtime_paths, get_run_dir
+from nanochat.rlm_policy import AttentionBackend
+
+
+def _write_json_atomic(path, value):
+    """Atomically publish JSON using only the standard library."""
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    created = False
+    try:
+        with temporary.open("x", encoding="utf-8") as stream:
+            created = True
+            json.dump(value, stream, indent=2, sort_keys=True, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        if created:
+            temporary.unlink(missing_ok=True)
+        raise
+
+
+def resolve_attention_request(contract, device_type):
+    """Resolve requested attention backend against override, reference contract, and device."""
+    valid = {"auto", *(backend.value for backend in AttentionBackend)}
+    reference = contract.get("attention_impl")
+    if reference is not None and reference not in valid:
+        raise ValueError(f"Unsupported reference attention_impl {reference!r}; expected one of {sorted(valid)}")
+    override = os.environ.get("NANOCHAT_ATTENTION_IMPL")
+    if override is not None and override not in valid:
+        raise ValueError("NANOCHAT_ATTENTION_IMPL must be 'auto', 'sdpa', or 'fa3'")
+    requested = override if override is not None else (reference if reference is not None else "auto")
+    if device_type == "cpu":
+        if requested == AttentionBackend.FA3.value:
+            raise ValueError("Requested FlashAttention 3 backend is unavailable for --device cpu")
+        env_value = AttentionBackend.SDPA.value
+    else:
+        env_value = requested
+    return reference, requested, env_value
 
 
 def parse_args():
@@ -33,7 +72,7 @@ def parse_args():
     return args
 
 
-def diagnostic_episode(model, forward_cycle, optimizer, loader, config, monitor, optimizer_step, *, step):
+def diagnostic_episode(model, forward_cycle, optimizer, loader, config, monitor, optimizer_step, *, step, accumulation=None):
     """Keep the loader's reusable storage alive until the entire unroll backpropagates."""
     import torch
     from nanochat.rlm_training import (
@@ -65,7 +104,8 @@ def diagnostic_episode(model, forward_cycle, optimizer, loader, config, monitor,
         )
     with torch.profiler.record_function("rlm.health.loss"):
         require_finite_loss(loss, step)
-    accumulation = config.accumulation_steps(model.config.text_length)
+    if accumulation is None:
+        accumulation = config.accumulation_steps(model.config.text_length)
     with torch.profiler.record_function("rlm.episode.backward"):
         (loss / accumulation).backward()
     with torch.profiler.record_function("rlm.health.gradients"):
@@ -148,33 +188,43 @@ def export_profile(profiler, directory, record_shapes):
 
 
 def profile_workload(model, forward_cycle, optimizer, loader, config, initial_decay,
-                     output_dir, warmup_episodes=3, record_shapes=True, minimum_available_gb=None):
+                     output_dir, warmup_episodes=3, record_shapes=True, minimum_available_gb=None,
+                     world_size=1):
     import torch
     from nanochat.rlm_training import (
         MemoryMonitor, apply_schedule, cuda_metrics, synchronize, write_json,
     )
 
+    if type(world_size) is not int or world_size < 1:
+        raise ValueError(f"Reference world_size must be a positive integer, got {world_size!r}")
+    reference_step = min(1, config.num_iterations - 1)
+    per_rank_accumulation = config.accumulation_steps(model.config.text_length, world_size)
     device = model.get_device()
     monitor = MemoryMonitor(minimum_available_gb)
     warmup = []
     try:
         with monitor:
-            apply_schedule(optimizer, config, 0, initial_decay)
+            apply_schedule(optimizer, config, reference_step, initial_decay)
+            warmup_optimizer_steps = 0
             for index in range(warmup_episodes):
+                step_optimizer = index == 0
                 synchronize(device)
                 started = time.monotonic()
                 result = diagnostic_episode(
                     model, forward_cycle, optimizer, loader, config, monitor,
-                    optimizer_step=index == 0, step=0 if index == 0 else 1,
+                    optimizer_step=step_optimizer, step=reference_step,
+                    accumulation=per_rank_accumulation,
                 )
                 synchronize(device)
                 result["duration_seconds"] = time.monotonic() - started
+                if step_optimizer:
+                    warmup_optimizer_steps += 1
                 warmup.append(result)
                 write_json(output_dir / "warmup.json", warmup)
                 print(f"Warmup episode {index + 1}/{warmup_episodes}: {result['duration_seconds']:.3f}s", flush=True)
-            if not optimizer.state:
+            if warmup_optimizer_steps < 1 or not optimizer.state:
                 raise RuntimeError("The profiling warmup did not initialize optimizer state")
-            apply_schedule(optimizer, config, 1, initial_decay)
+            apply_schedule(optimizer, config, reference_step, initial_decay)
             synchronize(device)
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
@@ -187,11 +237,12 @@ def profile_workload(model, forward_cycle, optimizer, loader, config, initial_de
             ) as profiler:
                 started = time.monotonic()
                 result = diagnostic_episode(
-                    model, forward_cycle, optimizer, loader, config, monitor, optimizer_step=True, step=1,
+                    model, forward_cycle, optimizer, loader, config, monitor,
+                    optimizer_step=True, step=reference_step, accumulation=per_rank_accumulation,
                 )
                 synchronize(device)
                 result["profiled_work_seconds"] = time.monotonic() - started
-            monitor.require_available(1)
+            monitor.require_available(reference_step)
             result.update({
                 "compiler_stats_before": graphs_before,
                 "compiler_stats_after": dict(torch._dynamo.utils.counters["stats"]),
@@ -203,11 +254,16 @@ def profile_workload(model, forward_cycle, optimizer, loader, config, initial_de
             raise RuntimeError("CUDA profiling captured no device events; inspect profiler/CUPTI support before interpreting timings")
         result.update({
             "status": "completed", "warmup_episodes": warmup_episodes,
-            "optimizer_steps_before_profile": 1, "profiled_optimizer_steps": 1,
-            "production_accumulation_steps": config.accumulation_steps(model.config.text_length),
-            "gradient_scale": 1 / config.accumulation_steps(model.config.text_length),
+            "warmup_optimizer_steps": warmup_optimizer_steps,
+            "optimizer_steps_before_profile": warmup_optimizer_steps,
+            "profiled_optimizer_steps": 1,
+            "reference_step": reference_step,
+            "reference_world_size": world_size,
+            "production_accumulation_steps": per_rank_accumulation,
+            "gradient_scale": 1 / per_rank_accumulation,
+            "gradient_scale_scope": "Local per-rank backward scale (1 / per_rank_accumulation) before cross-rank ReduceOp.AVG",
             "production_global_text_tokens": config.total_batch_size,
-            "scope": "One episode plus one optimizer step; production amortizes the optimizer over all accumulation episodes",
+            "scope": "One device processing one local episode plus one optimizer step; production averages gradients across ranks via ReduceOp.AVG and amortizes the optimizer over all per-rank accumulation episodes",
             "timing_limit": "Profiler instrumentation adds overhead; use the ordinary two-update probe for throughput comparisons",
         })
         write_json(output_dir / "result.json", result)
@@ -225,21 +281,30 @@ def profile_workload(model, forward_cycle, optimizer, loader, config, initial_de
 def run(args):
     import torch
     from nanochat.common import COMPUTE_DTYPE, compute_cleanup, compute_init, get_base_dir
-    from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
-    from nanochat.rlm import RecurrentGPT, RLMConfig
-    from nanochat.rlm_training import TrainingConfig, build_optimizer, file_digest, source_manifest, write_json
-    from nanochat.tokenizer import get_tokenizer
-    from nanochat.training_runtime import check_training_memory
-    from scripts.rlm_train import dataset_inventory
 
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         raise ValueError("RLM profiling supports one device per run")
     if COMPUTE_DTYPE not in (torch.bfloat16, torch.float32):
         raise ValueError("RLM profiling requires the training workflow's BF16 or FP32 compute")
     contract = json.loads(args.run_config.read_text())["contract"]
+    reference_attention, requested_attention, env_attention = resolve_attention_request(contract, args.device)
+    os.environ["NANOCHAT_ATTENTION_IMPL"] = env_attention
+
+    from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
+    from nanochat.flash_attention import attention_backend
+    from nanochat.rlm import RecurrentGPT, RLMConfig
+    from nanochat.rlm_training import TrainingConfig, build_optimizer, file_digest, source_manifest, write_json
+    from nanochat.tokenizer import get_tokenizer
+    from nanochat.training_runtime import check_training_memory
+    from scripts.rlm_train import dataset_inventory
+
     config = TrainingConfig(**contract["training_config"])
     model_config = RLMConfig(**contract["model_config"])
-    config.accumulation_steps(model_config.text_length)
+    world_size = contract.get("world_size", 1)
+    if type(world_size) is not int or world_size < 1:
+        raise ValueError(f"Reference contract world_size must be a positive integer, got {world_size!r}")
+    reference_step = min(1, config.num_iterations - 1)
+    per_rank_accumulation = config.accumulation_steps(model_config.text_length, world_size)
     _, _, _, _, device = compute_init(args.device)
     try:
         check_training_memory(device, 0)
@@ -254,16 +319,25 @@ def run(args):
         tokenizer = get_tokenizer()
         if tokenizer.get_vocab_size() != model_config.vocab_size:
             raise ValueError("Profiling tokenizer vocabulary does not match the recorded model")
+        effective_attention = attention_backend().value
         write_json(args.output_dir / "invocation.json", {
             "argv": sys.argv, "reference_run_config": str(args.run_config),
             "reference_contract": contract, "model_config": asdict(model_config),
             "training_config": asdict(config), "device": str(device),
+            "reference_step": reference_step,
+            "reference_world_size": world_size,
+            "per_rank_accumulation_steps": per_rank_accumulation,
+            "reference_attention_impl": reference_attention,
+            "requested_attention_impl": requested_attention,
+            "effective_attention_impl": effective_attention,
+            "attention_impl": effective_attention,
             "compute_dtype": str(COMPUTE_DTYPE), "torch_version": torch.__version__,
             "source": source_manifest(Path(__file__).resolve().parents[1]),
             "profiler_source_sha256": file_digest(Path(__file__)),
             "record_shapes": args.record_shapes, "profile_memory": True,
             "cuda_memory_limit_gb": os.environ["NANOCHAT_CUDA_MEMORY_LIMIT_GB"],
             "minimum_system_available_gb": os.environ["NANOCHAT_MIN_SYSTEM_AVAILABLE_GB"],
+            "scope": "One device processing one local episode",
             "initialization": "fresh model; checkpoint weights are not loaded",
         })
         with torch.device("meta"):
@@ -281,6 +355,7 @@ def run(args):
             model, forward, optimizer, loader, config, decay, args.output_dir,
             args.warmup_episodes, args.record_shapes,
             os.environ["NANOCHAT_MIN_SYSTEM_AVAILABLE_GB"],
+            world_size=world_size,
         )
     finally:
         compute_cleanup()
@@ -292,7 +367,6 @@ def main():
     args.run_config = args.run_config.expanduser().absolute()
     args.output_dir = args.output_dir.expanduser().absolute()
     args.output_dir.mkdir(parents=True, mode=0o700, exist_ok=False)
-    os.environ["NANOCHAT_ATTENTION_IMPL"] = "sdpa"
     os.environ.setdefault("NANOCHAT_DTYPE", "bfloat16" if args.device == "cuda" else "float32")
     os.environ.setdefault("NANOCHAT_CUDA_MEMORY_LIMIT_GB", "80")
     os.environ.setdefault("NANOCHAT_MIN_SYSTEM_AVAILABLE_GB", "16")
@@ -302,8 +376,7 @@ def main():
         result = run(args)
     except BaseException as exc:
         if not (args.output_dir / "failure.json").exists():
-            from nanochat.rlm_training import write_json
-            write_json(args.output_dir / "failure.json", {
+            _write_json_atomic(args.output_dir / "failure.json", {
                 "status": "failed", "error_type": type(exc).__name__, "error": str(exc),
             })
         raise

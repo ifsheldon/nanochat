@@ -139,28 +139,105 @@ def training_arguments(recipe, output_dir, *, model_profile, total_batch_token_s
     return arguments
 
 
+_CUDA_PROBE_SCRIPT = """
+import json
+import os
+import sys
+
+import torch
+
+num_gpus = int(sys.argv[1])
+if not torch.cuda.is_available():
+    print(json.dumps({"error": "CUDA is unavailable. Check nvidia-smi and the NVIDIA driver's support for this repository's locked PyTorch 2.14.1 CUDA 12.6 build; do not substitute a different training environment silently."}))
+    raise SystemExit(1)
+available = torch.cuda.device_count()
+if available < num_gpus:
+    print(json.dumps({"error": f"Requested {num_gpus} H100 GPUs, but only {available} CUDA devices are visible."}))
+    raise SystemExit(1)
+visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+if visible is not None:
+    device_ids = []
+    for part in visible.split(","):
+        stripped = part.strip()
+        if not stripped:
+            break
+        device_ids.append(stripped)
+else:
+    device_ids = [str(index) for index in range(available)]
+if len(device_ids) < num_gpus:
+    print(json.dumps({"error": f"Requested {num_gpus} H100 GPUs, but only {len(device_ids)} CUDA devices are visible."}))
+    raise SystemExit(1)
+devices = []
+for index in range(num_gpus):
+    properties = torch.cuda.get_device_properties(index)
+    with torch.cuda.device(index):
+        bf16_supported = bool(torch.cuda.is_bf16_supported())
+    free, total = torch.cuda.mem_get_info(index)
+    devices.append({
+        "device": device_ids[index],
+        "name": properties.name,
+        "total_bytes": int(total),
+        "free_bytes": int(free),
+        "bf16_supported": bf16_supported,
+    })
+print(json.dumps({
+    "devices": devices,
+    "visible_devices": ",".join(device_ids[:num_gpus]),
+    "torch": torch.__version__,
+    "torch_cuda": torch.version.cuda,
+}))
+"""
+
+
+def _probe_cuda_devices(num_gpus):
+    """Query CUDA devices in a short-lived subprocess so the parent holds no GPU context."""
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", _CUDA_PROBE_SCRIPT, str(num_gpus)],
+            env=os.environ.copy(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise RuntimeError("Cannot launch the CUDA preflight subprocess.") from exc
+    payload = None
+    for line in reversed(completed.stdout.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{"):
+            try:
+                payload = json.loads(stripped)
+                break
+            except json.JSONDecodeError:
+                continue
+    if completed.returncode != 0:
+        if isinstance(payload, dict) and payload.get("error"):
+            raise RuntimeError(payload["error"])
+        detail = completed.stderr.strip() or completed.stdout.strip() or f"exit status {completed.returncode}"
+        raise RuntimeError(f"CUDA preflight probe failed: {detail}")
+    if not isinstance(payload, dict) or "devices" not in payload:
+        raise RuntimeError("CUDA preflight probe returned malformed output.")
+    return payload
+
+
 def check_gpu(num_gpus):
     import psutil
-    import torch
 
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA is unavailable. Check nvidia-smi and the NVIDIA driver's support for this repository's locked PyTorch 2.14.1 CUDA 12.6 build; do not substitute a different training environment silently.")
-    available = torch.cuda.device_count()
-    if available < num_gpus:
-        raise RuntimeError(f"Requested {num_gpus} H100 GPUs, but only {available} CUDA devices are visible.")
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    device_ids = visible.split(",") if visible is not None else [str(index) for index in range(available)]
+    probe = _probe_cuda_devices(num_gpus)
     devices = []
-    for index in range(num_gpus):
-        properties = torch.cuda.get_device_properties(index)
-        if "H100" not in properties.name or "MIG" in properties.name or properties.total_memory < 75 * GB:
-            raise RuntimeError(f"Selected device {index} must be a full H100 GPU with at least 75 GB of VRAM; found {properties.name} with {properties.total_memory / GB:.1f} GB.")
-        with torch.cuda.device(index):
-            if not torch.cuda.is_bf16_supported():
-                raise RuntimeError(f"Selected GPU {index}/runtime does not support the required BF16 compute.")
-        free, total = torch.cuda.mem_get_info(index)
-        devices.append({"device": device_ids[index], "name": properties.name,
-                        "total_bytes": total, "free_bytes": free})
+    for index, device in enumerate(probe["devices"]):
+        if "H100" not in device["name"] or "MIG" in device["name"] or device["total_bytes"] < 75 * GB:
+            raise RuntimeError(f"Selected device {index} must be a full H100 GPU with at least 75 GB of VRAM; found {device['name']} with {device['total_bytes'] / GB:.1f} GB.")
+        if not device["bf16_supported"]:
+            raise RuntimeError(f"Selected GPU {index}/runtime does not support the required BF16 compute.")
+        devices.append({
+            "device": device["device"],
+            "name": device["name"],
+            "total_bytes": device["total_bytes"],
+            "free_bytes": device["free_bytes"],
+        })
+    if len(devices) != num_gpus:
+        raise RuntimeError(f"Requested {num_gpus} H100 GPUs, but probe returned {len(devices)} devices.")
     ceiling = min(min(device["total_bytes"], device["free_bytes"]) for device in devices) - 2 * GB
     if ceiling <= 0:
         raise RuntimeError("The selected GPU has no usable memory after the 2 GB external-allocation reserve.")
@@ -175,9 +252,9 @@ def check_gpu(num_gpus):
         raise RuntimeError("Cannot query the NVIDIA driver with nvidia-smi.") from exc
     return {
         "num_gpus": num_gpus, "devices": devices,
-        "visible_devices": ",".join(device_ids[:num_gpus]),
+        "visible_devices": probe["visible_devices"],
         "allocator_limit_gb": ceiling / GB, "driver_versions": driver,
-        "torch": torch.__version__, "torch_cuda": torch.version.cuda,
+        "torch": probe["torch"], "torch_cuda": probe["torch_cuda"],
         "host_total_bytes": memory.total, "host_available_bytes": memory.available,
     }
 

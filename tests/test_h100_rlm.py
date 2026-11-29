@@ -1,6 +1,5 @@
 """Exercise the H100 handoff's ordered decisions and checkpoint resume on CPU."""
 
-from contextlib import nullcontext
 from dataclasses import asdict
 import json
 import os
@@ -428,29 +427,130 @@ def test_signal_termination_does_not_trigger_fallback_even_with_oom_result(tmp_p
     assert len(calls) == 1
 
 
+def _install_fake_torch(tmp_path, monkeypatch, *, available=True, count=4, devices=None, record_path=None):
+    fake_site = tmp_path / "fake_site"
+    fake_site.mkdir(exist_ok=True)
+    config_path = tmp_path / "fake_torch_config.json"
+    config_path.write_text(json.dumps({
+        "available": available,
+        "count": count,
+        "devices": devices or {},
+        "record_path": str(record_path) if record_path is not None else None,
+    }))
+    (fake_site / "torch.py").write_text('''import json
+import os
+from types import SimpleNamespace
+
+_cfg = json.loads(open(os.environ["FAKE_TORCH_CONFIG"]).read())
+_current = []
+_events = []
+
+def _record():
+    if _cfg["record_path"]:
+        with open(_cfg["record_path"], "w") as handle:
+            json.dump({"events": _events, "visible": os.environ.get("CUDA_VISIBLE_DEVICES"), "pid": os.getpid()}, handle)
+
+class _Device:
+    def __init__(self, index):
+        self.index = index
+    def __enter__(self):
+        _current.append(self.index)
+    def __exit__(self, *_):
+        _current.pop()
+
+def _device_cfg(index):
+    return _cfg["devices"].get(str(index), {})
+
+class cuda:
+    @staticmethod
+    def is_available():
+        return _cfg["available"]
+
+    @staticmethod
+    def device_count():
+        return _cfg["count"]
+
+    @staticmethod
+    def get_device_properties(index):
+        _events.append(("properties", index))
+        _record()
+        entry = _device_cfg(index)
+        return SimpleNamespace(name=entry.get("name", "NVIDIA H100"), total_memory=entry.get("total_memory", 85_000_000_000))
+
+    device = _Device
+
+    @staticmethod
+    def is_bf16_supported():
+        assert _current, "is_bf16_supported queried without active cuda.device"
+        entry = _device_cfg(_current[-1])
+        return entry.get("bf16", True)
+
+    @staticmethod
+    def mem_get_info(index):
+        entry = _device_cfg(index)
+        return (entry.get("free_memory", 83_000_000_000), entry.get("total_memory", 85_000_000_000))
+
+__version__ = "locked-torch"
+version = SimpleNamespace(cuda="12.6")
+''')
+    monkeypatch.setenv("FAKE_TORCH_CONFIG", str(config_path))
+    existing = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv("PYTHONPATH", f"{fake_site}{os.pathsep}{existing}" if existing else str(fake_site))
+    return config_path
+
+
 @pytest.mark.parametrize("name,total_gb,free_gb,allocator_limit_gb", [
     ("NVIDIA H100 80GB HBM3", 85, 83, 81),
     ("NVIDIA H100 NVL", 94, 92, 90),
 ])
-def test_gpu_capacity_and_environment_override_spark_allocator_limit(monkeypatch, name, total_gb, free_gb, allocator_limit_gb):
-    cuda = SimpleNamespace(
-        is_available=lambda: True, device_count=lambda: 1,
-        get_device_properties=lambda _: SimpleNamespace(name=name, total_memory=total_gb * launcher.GB),
-        is_bf16_supported=lambda: True, device=lambda _: nullcontext(),
-        mem_get_info=lambda _: (free_gb * launcher.GB, total_gb * launcher.GB),
+def test_gpu_capacity_and_environment_override_spark_allocator_limit(tmp_path, monkeypatch, name, total_gb, free_gb, allocator_limit_gb):
+    record_path = tmp_path / "probe_record.json"
+    config_path = _install_fake_torch(
+        tmp_path, monkeypatch, count=1,
+        devices={"0": {"name": name, "total_memory": total_gb * launcher.GB, "free_memory": free_gb * launcher.GB}},
+        record_path=record_path,
     )
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda, __version__="locked-torch", version=SimpleNamespace(cuda="13.2")))
     monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(virtual_memory=lambda: SimpleNamespace(total=64 * launcher.GB, available=40 * launcher.GB)))
     monkeypatch.setattr(launcher.subprocess, "check_output", lambda *_args, **_kwargs: "driver-version\n")
     monkeypatch.setenv("NANOCHAT_CUDA_MEMORY_LIMIT_GB", "100")
     monkeypatch.setenv("NANOCHAT_DTYPE", "float32")
     gpu = launcher.check_gpu(1)
+    probe_record = json.loads(record_path.read_text())
+    assert probe_record["pid"] != os.getpid()
+    with pytest.raises(ProcessLookupError):
+        os.kill(probe_record["pid"], 0)
     environment = launcher.runtime_environment(Path("/run"), Path("/datasets"), gpu)
     assert float(environment["NANOCHAT_CUDA_MEMORY_LIMIT_GB"]) == allocator_limit_gb
     assert environment["NANOCHAT_DTYPE"] == "bfloat16"
-    cuda.get_device_properties = lambda _: SimpleNamespace(name="NVIDIA H100 80GB MIG", total_memory=85 * launcher.GB)
+    config_path.write_text(json.dumps({
+        "available": True, "count": 1,
+        "devices": {"0": {"name": "NVIDIA H100 80GB MIG", "total_memory": 85 * launcher.GB, "free_memory": 83 * launcher.GB}},
+        "record_path": None,
+    }))
     with pytest.raises(RuntimeError, match="full H100"):
         launcher.check_gpu(1)
+
+
+def test_check_gpu_keeps_torch_unimported_in_parent_launcher(tmp_path, monkeypatch):
+    _install_fake_torch(tmp_path, monkeypatch, count=1)
+    script = '''
+import sys
+from types import SimpleNamespace
+import scripts.h100_rlm as launcher
+
+sys.modules["psutil"] = SimpleNamespace(virtual_memory=lambda: SimpleNamespace(total=64 * launcher.GB, available=40 * launcher.GB))
+launcher.subprocess.check_output = lambda *_a, **_kw: "driver-version\\n"
+gpu = launcher.check_gpu(1)
+assert gpu["num_gpus"] == 1
+assert "torch" not in sys.modules
+'''
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=launcher.REPOSITORY,
+        env=os.environ.copy(),
+        capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr + completed.stdout
 
 
 def test_probe_symlink_is_rejected_before_dispatch_or_external_writes(tmp_path):
@@ -542,36 +642,28 @@ def test_cli_requires_an_explicit_supported_gpu_count(resume, count):
 
 @pytest.mark.parametrize("num_gpus", [1, 2, 4])
 @pytest.mark.parametrize("visible", [None, "5,2,7,3", "GPU-a,GPU-b,GPU-c,GPU-d"])
-def test_gpu_selection_respects_visibility_and_uses_smallest_selected_free_memory(monkeypatch, num_gpus, visible):
+def test_gpu_selection_respects_visibility_and_uses_smallest_selected_free_memory(tmp_path, monkeypatch, num_gpus, visible):
     if visible is None:
         monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     else:
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
-    selected = []
-    current = []
-    class Device:
-        def __init__(self, index):
-            self.index = index
-        def __enter__(self):
-            current.append(self.index)
-        def __exit__(self, *_):
-            current.pop()
-    def properties(index):
-        selected.append(index)
-        return SimpleNamespace(name="NVIDIA H100", total_memory=85 * launcher.GB)
-    cuda = SimpleNamespace(
-        is_available=lambda: True, device_count=lambda: 4, get_device_properties=properties,
-        device=Device, is_bf16_supported=lambda: bool(current),
-        mem_get_info=lambda index: ((83 - index) * launcher.GB, 85 * launcher.GB),
+    record_path = tmp_path / "probe_record.json"
+    _install_fake_torch(
+        tmp_path, monkeypatch, count=4,
+        devices={str(index): {"free_memory": (83 - index) * launcher.GB, "total_memory": 85 * launcher.GB} for index in range(4)},
+        record_path=record_path,
     )
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda, __version__="locked", version=SimpleNamespace(cuda="12.6")))
     monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(virtual_memory=lambda: SimpleNamespace(total=128 * launcher.GB, available=100 * launcher.GB)))
     monkeypatch.setattr(launcher.subprocess, "check_output", lambda *_args, **_kwargs: "driver\n")
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
     monkeypatch.setenv("MASTER_ADDR", "stale")
     gpu = launcher.check_gpu(num_gpus)
+    probe_record = json.loads(record_path.read_text())
+    assert probe_record["visible"] == visible
+    selected = [index for event, index in probe_record["events"] if event == "properties"]
     environment = launcher.runtime_environment(Path("/run"), Path("/datasets"), gpu)
     tokens = visible.split(",") if visible is not None else ["0", "1", "2", "3"]
+    assert [device["device"] for device in gpu["devices"]] == tokens[:num_gpus]
     assert environment["CUDA_VISIBLE_DEVICES"] == ",".join(tokens[:num_gpus])
     assert selected == list(range(num_gpus))
     assert float(environment["NANOCHAT_CUDA_MEMORY_LIMIT_GB"]) == 82 - num_gpus
@@ -580,33 +672,40 @@ def test_gpu_selection_respects_visibility_and_uses_smallest_selected_free_memor
     assert "MASTER_ADDR" not in environment
 
 
-@pytest.mark.parametrize("invalid", ["unavailable", "not-h100", "mig", "small", "bf16"])
-def test_every_selected_gpu_is_validated_before_launch(monkeypatch, invalid):
-    def properties(index):
-        name = "NVIDIA H100"
-        total = 85 * launcher.GB
-        if index == 1:
-            name = {"not-h100": "NVIDIA A100", "mig": "NVIDIA H100 MIG"}.get(invalid, name)
-            if invalid == "small":
-                total = 40 * launcher.GB
-        return SimpleNamespace(name=name, total_memory=total)
-    current = []
-    class Device:
-        def __init__(self, index):
-            self.index = index
-        def __enter__(self):
-            current.append(self.index)
-        def __exit__(self, *_):
-            current.pop()
-    cuda = SimpleNamespace(
-        is_available=lambda: True, device_count=lambda: 1 if invalid == "unavailable" else 4,
-        get_device_properties=properties, device=Device,
-        is_bf16_supported=lambda: not (invalid == "bf16" and current[-1] == 1),
-        mem_get_info=lambda _: (83 * launcher.GB, 85 * launcher.GB),
+@pytest.mark.parametrize("invalid", ["cuda-unavailable", "unavailable", "not-h100", "mig", "small", "bf16", "low-free-memory"])
+def test_every_selected_gpu_is_validated_before_launch(tmp_path, monkeypatch, invalid):
+    device_one = {"name": "NVIDIA H100", "total_memory": 85 * launcher.GB, "free_memory": 83 * launcher.GB, "bf16": True}
+    if invalid == "not-h100":
+        device_one["name"] = "NVIDIA A100"
+    elif invalid == "mig":
+        device_one["name"] = "NVIDIA H100 MIG"
+    elif invalid == "small":
+        device_one["total_memory"] = 40 * launcher.GB
+        device_one["free_memory"] = 40 * launcher.GB
+    elif invalid == "bf16":
+        device_one["bf16"] = False
+    elif invalid == "low-free-memory":
+        device_one["free_memory"] = 1 * launcher.GB
+    _install_fake_torch(
+        tmp_path, monkeypatch,
+        available=invalid != "cuda-unavailable",
+        count=1 if invalid == "unavailable" else 4,
+        devices={"1": device_one},
     )
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
-    with pytest.raises(RuntimeError, match="visible|full H100|BF16"):
+    with pytest.raises(RuntimeError, match="CUDA is unavailable|visible|full H100|BF16|usable memory"):
         launcher.check_gpu(2)
+
+
+def test_cuda_visible_devices_whitespace_and_empty_tokens(tmp_path, monkeypatch):
+    _install_fake_torch(tmp_path, monkeypatch, available=True, count=4)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0, 1")
+    gpu = launcher.check_gpu(2)
+    assert [device["device"] for device in gpu["devices"]] == ["0", "1"]
+    assert gpu["visible_devices"] == "0,1"
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    with pytest.raises(RuntimeError, match="visible"):
+        launcher.check_gpu(1)
 
 
 @pytest.mark.parametrize("num_gpus", [2, 4])

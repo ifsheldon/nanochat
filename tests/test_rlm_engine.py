@@ -245,3 +245,89 @@ def test_predict_next_logits_matches_individual_prompts_across_chunk_boundaries(
         torch.testing.assert_close(batched[idx], single, atol=1e-5, rtol=1e-5)
         ref_top1 = next(RLMGenerator(model).generate(prompt, max_tokens=1, temperature=0.0))
         assert int(batched[idx].argmax().item()) == ref_top1
+
+
+def test_rlm_engine_calculator_rejects_oversized_and_preserves_batch_parity():
+    class CommaToyTokenizer(ToyChatTokenizer):
+        CHARS = ToyChatTokenizer.CHARS + ",'abcount"
+
+    tokenizer = CommaToyTokenizer()
+    py_start = tokenizer.encode_special("<|python_start|>")
+    py_end = tokenizer.encode_special("<|python_end|>")
+    out_start = tokenizer.encode_special("<|output_start|>")
+    out_end = tokenizer.encode_special("<|output_end|>")
+    end_tok = tokenizer.encode_special("<|assistant_end|>")
+
+    huge_expr = "9" * 4000 + "*" + "9" * 4000
+    scripted = [
+        py_start, *tokenizer.encode(huge_expr), py_end,
+        py_start, *tokenizer.encode("()"), py_end,
+        py_start, *tokenizer.encode("'a,b,c'.count(',')"), py_end,
+        *tokenizer.encode("7"),
+        end_tok,
+    ]
+    expected_out = [out_start, *tokenizer.encode("2"), out_end]
+    forced_set = set(expected_out)
+
+    class AutoCursorScriptedRLM:
+        def __init__(self):
+            self.config = SimpleNamespace(
+                vocab_size=64, text_length=4, memory_tokens=2,
+                n_kv_head=2, n_head=2, n_embd=16, n_layer=2,
+            )
+            self.training = False
+            self.sampled_cursor = 0
+            self.started_decode = False
+
+        def get_device(self):
+            return torch.device("cpu")
+
+        def _next_logits(self, batch: int) -> torch.Tensor:
+            logits = torch.full((batch, 64), -20.0)
+            target = scripted[min(self.sampled_cursor, len(scripted) - 1)]
+            logits[:, target] = 20.0
+            return logits
+
+        def forward_cycle(self, text_ids, memory=None, *, write_memory=True):
+            if self.started_decode and int(text_ids[0, -1].item()) not in forced_set:
+                self.sampled_cursor += 1
+            mem = torch.zeros((text_ids.size(0), 2, 16))
+            return SimpleNamespace(memory=mem, logits=None)
+
+        def prefill_cycle(self, text_ids, memory=None, *, kv_cache):
+            self.started_decode = True
+            kv_cache.advance((2 if memory is not None else 0) + 1 + text_ids.size(1))
+            return self._next_logits(text_ids.size(0))
+
+        def decode_token(self, token_ids, *, kv_cache):
+            if int(token_ids[0, 0].item()) not in forced_set:
+                self.sampled_cursor += 1
+            kv_cache.advance(1)
+            return self._next_logits(token_ids.size(0))
+
+    auto_model = AutoCursorScriptedRLM()
+    auto_engine = RLMEngine(auto_model, tokenizer)
+    prompt = [63, 1, 2]
+    stream_tokens = []
+    stream_masks = []
+    for col, mask_col in auto_engine.generate(prompt, num_samples=1, max_tokens=len(scripted) + 10, temperature=0.0):
+        if col[0] == end_tok:
+            break
+        stream_tokens.append(col[0])
+        stream_masks.append(mask_col[0])
+
+    expected_tokens = [
+        py_start, *tokenizer.encode(huge_expr), py_end,
+        py_start, *tokenizer.encode("()"), py_end,
+        py_start, *tokenizer.encode("'a,b,c'.count(',')"), py_end,
+        *expected_out,
+        *tokenizer.encode("7"),
+    ]
+    assert stream_tokens == expected_tokens
+
+    batch_model = AutoCursorScriptedRLM()
+    batch_seqs, batch_masks = RLMEngine(batch_model, tokenizer).generate_batch(
+        prompt, num_samples=1, max_tokens=len(scripted) + 10, temperature=0.0,
+    )
+    assert batch_seqs[0][len(prompt):] == stream_tokens
+    assert batch_masks[0][len(prompt):] == stream_masks

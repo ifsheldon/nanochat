@@ -4,8 +4,13 @@ Test Engine class. Example run:
 python -m pytest tests/test_engine.py -v
 """
 
+import os
+import signal
+import threading
+import pytest
 import torch
-from nanochat.engine import KVCache, Engine
+from nanochat.engine import KVCache, Engine, RowState, use_calculator
+from nanochat.gpt import GPT, GPTConfig
 from dataclasses import dataclass
 
 
@@ -265,3 +270,169 @@ def test_different_seeds_introduce_variation_when_temperature_nonzero():
 
     # Sanity check: sampling actually introduces variation
     assert len(outputs) > 1, "All seeds produced the same output which is statistically highly improbable."
+
+
+# -----------------------------------------------------------------------------
+# Finding #20: Bounded AST calculator tests
+
+
+def test_use_calculator_arithmetic_and_count_edge_cases():
+    # Ordinary arithmetic & unary operators
+    assert use_calculator("6 * 7") == "42"
+    assert use_calculator("10 + 2 * 3 - 4 // 2") == "14"
+    assert use_calculator("12 / 60") == "0.2"
+    assert use_calculator("-5 + +8") == "3"
+
+    # Grouped thousands in numeric operands
+    assert use_calculator("1,000 + 2,500") == "3500"
+    assert use_calculator("1,234,567.5 * 2") == "2469135.0"
+    assert use_calculator("1,000 + 'a,b'.count(',')") == "1001"
+
+    # Comma-containing strings and bounded .count() calls
+    assert use_calculator("'a,b,c'.count(',')") == "2"
+    assert use_calculator("'banana'.count('a', 1, 5)") == "2"
+    assert use_calculator("'1,000'.count(',', 1, 5)") == "1"
+    assert use_calculator("'123456'.count('2',1,100)") == "1"
+    assert use_calculator("'123456'.count('1',1,100)") == "0"
+
+    # Non-finite, non-number, tuple, Ellipsis, disallowed ops, and oversized inputs
+    for rejected in (
+        "...",
+        "()",
+        "(1, 2)",
+        "(1,2)",
+        "True",
+        "False",
+        "True + 1",
+        "'hello'",
+        "'a' * 100000",
+        "'a' + 'b'",
+        "2 ** 10",
+        "10 % 3",
+        "1 << 4",
+        "1 / 0",
+        "1 // 0",
+        "1e308 * 10",
+        "1e309",
+        "__import__('os')",
+        "'9'*4000 + '*' + '9'*4000",
+        "9" * 4000 + "*" + "9" * 4000,
+        "1+" * 40 + "1",  # > 64 AST nodes
+        "1" + " + 1" * 90,  # > 256 chars
+    ):
+        assert use_calculator(rejected) is None, f"Expected None for {rejected!r}"
+
+
+def test_use_calculator_int_bit_length_cap(monkeypatch):
+    import nanochat.engine as engine_mod
+    monkeypatch.setattr(engine_mod, "_MAX_CALC_INT_BITS", 16)
+    assert use_calculator("256 * 256") is None  # 65536 has 17 bits
+    assert use_calculator("255 * 255") == "65025"  # 16 bits
+
+
+def test_use_calculator_worker_thread_preserves_sigalrm():
+    prev_handler = signal.getsignal(signal.SIGALRM)
+    sentinel_handler = lambda signum, frame: None
+    signal.signal(signal.SIGALRM, sentinel_handler)
+    results = []
+    try:
+        worker = threading.Thread(
+            target=lambda: results.append((use_calculator("12 * 13"), use_calculator("'a,b'.count(',')"))),
+        )
+        worker.start()
+        worker.join(timeout=5)
+        assert results == [("156", "1")]
+        assert signal.getsignal(signal.SIGALRM) is sentinel_handler
+    finally:
+        signal.signal(signal.SIGALRM, prev_handler)
+
+
+def test_use_calculator_gsm8k_parity_when_cached():
+    from nanochat.common import get_datasets_dir
+    manifest = os.path.join(get_datasets_dir(), "task_data", "openai--gsm8k", "main", "test", "manifest.json")
+    if not os.path.exists(manifest):
+        pytest.skip("GSM8K test dataset not cached in NANOCHAT_DATASETS_DIR")
+    from tasks.gsm8k import GSM8K
+    ds = GSM8K("main", "test")
+    count = 0
+    for i in range(len(ds)):
+        for part in ds[i]["messages"][1]["content"]:
+            if part["type"] == "python":
+                expr = part["text"]
+                expected = str(eval(expr.replace(",", ""), {"__builtins__": {}}, {}))
+                assert use_calculator(expr) == expected
+                count += 1
+    assert count == 4282
+
+
+def test_engine_calculator_tool_valid_and_rejected_expressions():
+    tokenizer = ByteTokenizer()
+    py_start = tokenizer.encode_special("<|python_start|>")
+    py_end = tokenizer.encode_special("<|python_end|>")
+    out_start = tokenizer.encode_special("<|output_start|>")
+    out_end = tokenizer.encode_special("<|output_end|>")
+    end_tok = tokenizer.encode_special("<|assistant_end|>")
+
+    huge_expr = "9" * 4000 + "*" + "9" * 4000
+    scripted = [
+        py_start, *tokenizer.encode(huge_expr), py_end,
+        py_start, *tokenizer.encode("()"), py_end,
+        py_start, *tokenizer.encode("'a,b,c'.count(',')"), py_end,
+        *tokenizer.encode("ok"),
+        end_tok,
+    ]
+
+    expected_forced = [out_start, *tokenizer.encode("2"), out_end]
+    forced_set = set(expected_forced)
+
+    class ScriptedModel:
+        def __init__(self):
+            self.config = MockConfig()
+            self._device = torch.device("cpu")
+            self.cursor = 0
+
+        def get_device(self):
+            return self._device
+
+        def forward(self, ids, kv_cache=None):
+            B, T = ids.shape
+            if kv_cache is not None:
+                kv_cache.advance(T)
+            if T == 1 and int(ids[0, 0].item()) not in forced_set:
+                self.cursor += 1
+            logits = torch.full((B, T, 262), -20.0)
+            target = scripted[min(self.cursor, len(scripted) - 1)]
+            logits[:, -1, target] = 20.0
+            return logits
+
+    model = ScriptedModel()
+    engine = Engine(model, tokenizer)
+    prompt = [tokenizer.get_bos_token_id(), *tokenizer.encode("q")]
+    out_tokens = []
+    out_masks = []
+    for col, mask_col in engine.generate(prompt, num_samples=1, max_tokens=len(scripted) + 10, temperature=0.0):
+        if col[0] == end_tok:
+            break
+        out_tokens.append(col[0])
+        out_masks.append(mask_col[0])
+
+    expected_tokens = [
+        py_start, *tokenizer.encode(huge_expr), py_end,
+        py_start, *tokenizer.encode("()"), py_end,
+        py_start, *tokenizer.encode("'a,b,c'.count(',')"), py_end,
+        *expected_forced,
+        *tokenizer.encode("ok"),
+    ]
+    assert out_tokens == expected_tokens
+    # Reset cursor to re-run identical scripted generation via generate_batch
+    model.cursor = 0
+    batch_tokens, batch_masks = engine.generate_batch(
+        prompt, num_samples=1, max_tokens=len(scripted) + 10, temperature=0.0,
+    )
+    assert batch_tokens[0][len(prompt):] == out_tokens
+    assert batch_masks[0][len(prompt):] == out_masks
+
+
+def test_use_calculator_preserves_triple_quoted_strings():
+    assert use_calculator("'''don't 1,000'''.count(',')") == "1"
+    assert use_calculator('"""a "quote" 1,000""".count(",")') == "1"

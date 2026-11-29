@@ -11,72 +11,188 @@ Notes:
 The whole thing is made as efficient as possible.
 """
 
+import ast
+import math
+import operator
+import re
 import torch
 import torch.nn.functional as F
-import signal
-import warnings
-from contextlib import contextmanager
 from collections import deque
 from nanochat.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
 from nanochat.checkpoint_manager import load_model
 
 # -----------------------------------------------------------------------------
 # Calculator tool helpers
-@contextmanager
-def timeout(duration, formula):
-    def timeout_handler(signum, frame):
-        raise Exception(f"'{formula}': timed out after {duration} seconds")
+_MAX_CALC_EXPR_LEN = 256
+_MAX_CALC_AST_NODES = 64
+_MAX_CALC_INT_BITS = 4096
+_THOUSANDS_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\w.,])")
+_CALC_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+}
+_CALC_UNARY_OPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
 
-    signal.signal(signal.SIGALRM, timeout_handler)
-    signal.alarm(duration)
-    yield
-    signal.alarm(0)
 
-def eval_with_timeout(formula, max_time=3):
-    try:
-        with timeout(max_time, formula):
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", SyntaxWarning)
-                return eval(formula, {"__builtins__": {}}, {})
-    except Exception as e:
-        signal.alarm(0)
-        # print(f"Warning: Failed to eval {formula}, exception: {e}") # it's ok ignore wrong calculator usage
-        return None
+class _CalcRejected(Exception):
+    """Internal signal for rejected calculator expressions."""
+
+
+def _is_calc_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _validate_calc_number(value):
+    if not _is_calc_number(value):
+        raise _CalcRejected()
+    if isinstance(value, int):
+        if value.bit_length() > _MAX_CALC_INT_BITS:
+            raise _CalcRejected()
+    elif not math.isfinite(value):
+        raise _CalcRejected()
+    return value
+
+
+def _normalize_thousands(expr):
+    """Strip thousands-separator commas in numeric operands while preserving string literals and .count() args."""
+    out = []
+    paren_stack = []
+    n = len(expr)
+    i = 0
+    while i < n:
+        ch = expr[i]
+        if expr.startswith("'''", i) or expr.startswith('"""', i):
+            quote = expr[i:i + 3]
+            out.append(quote)
+            i += 3
+            while i < n:
+                if expr.startswith(quote, i):
+                    out.append(quote)
+                    i += 3
+                    break
+                c = expr[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(expr[i])
+                    i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                c = expr[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(expr[i])
+                    i += 1
+                elif c == quote:
+                    break
+            continue
+        if ch == "(":
+            paren_stack.append(expr[:i].rstrip().endswith(".count"))
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            if paren_stack:
+                paren_stack.pop()
+            out.append(ch)
+            i += 1
+            continue
+        if (
+            ch.isdigit()
+            and not (paren_stack and paren_stack[-1])
+            and (i == 0 or not (expr[i - 1].isalnum() or expr[i - 1] in "._,"))
+        ):
+            match = _THOUSANDS_RE.match(expr, i)
+            if match:
+                out.append(match.group(0).replace(",", ""))
+                i = match.end()
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _eval_calc_node(node):
+    if isinstance(node, ast.Expression):
+        return _eval_calc_node(node.body)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            return node.value
+        return _validate_calc_number(node.value)
+    if isinstance(node, ast.UnaryOp):
+        op_fn = _CALC_UNARY_OPS.get(type(node.op))
+        if op_fn is None:
+            raise _CalcRejected()
+        operand = _validate_calc_number(_eval_calc_node(node.operand))
+        return _validate_calc_number(op_fn(operand))
+    if isinstance(node, ast.BinOp):
+        op_fn = _CALC_BIN_OPS.get(type(node.op))
+        if op_fn is None:
+            raise _CalcRejected()
+        left = _validate_calc_number(_eval_calc_node(node.left))
+        right = _validate_calc_number(_eval_calc_node(node.right))
+        try:
+            result = op_fn(left, right)
+        except (ZeroDivisionError, OverflowError, ValueError) as exc:
+            raise _CalcRejected() from exc
+        return _validate_calc_number(result)
+    if isinstance(node, ast.Call):
+        if (
+            not isinstance(node.func, ast.Attribute)
+            or node.func.attr != "count"
+            or node.keywords
+            or not (1 <= len(node.args) <= 3)
+            or any(isinstance(arg, ast.Starred) for arg in node.args)
+            or not isinstance(node.func.value, ast.Constant)
+            or not isinstance(node.func.value.value, str)
+        ):
+            raise _CalcRejected()
+        sub = _eval_calc_node(node.args[0])
+        if not isinstance(sub, str):
+            raise _CalcRejected()
+        slice_args = []
+        for arg in node.args[1:]:
+            val = _eval_calc_node(arg)
+            if not (isinstance(val, int) and not isinstance(val, bool)):
+                raise _CalcRejected()
+            slice_args.append(val)
+        return _validate_calc_number(node.func.value.value.count(sub, *slice_args))
+    raise _CalcRejected()
+
 
 def use_calculator(expr):
     """
-    Evaluate a Python expression safely.
-    Supports both math expressions and string operations like .count()
+    Evaluate a bounded arithmetic or literal-string .count() expression safely.
+    Returns a formatted string result, or None if the expression is invalid or rejected.
     """
-    # Remove commas from numbers
-    expr = expr.replace(",", "")
-
-    # Check if it's a pure math expression (old behavior)
-    if all([x in "0123456789*+-/.() " for x in expr]):
-        if "**" in expr:  # disallow power operator
-            return None
-        return eval_with_timeout(expr)
-
-    # Check if it's a string operation we support
-    # Allow: strings (single/double quotes), .count(), letters, numbers, spaces, parens
-    allowed_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'\"()._ "
-    if not all([x in allowed_chars for x in expr]):
+    if not isinstance(expr, str) or len(expr) > _MAX_CALC_EXPR_LEN:
         return None
-
-    # Disallow dangerous patterns
-    dangerous_patterns = ['__', 'import', 'exec', 'eval', 'compile', 'open', 'file',
-                         'input', 'raw_input', 'globals', 'locals', 'vars', 'dir',
-                         'getattr', 'setattr', 'delattr', 'hasattr']
-    expr_lower = expr.lower()
-    if any(pattern in expr_lower for pattern in dangerous_patterns):
+    expr = expr.strip()
+    if not expr:
         return None
-
-    # Only allow .count() method for now (can expand later)
-    if '.count(' not in expr:
+    normalized = _normalize_thousands(expr)
+    try:
+        tree = ast.parse(normalized, mode="eval")
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
         return None
-
-    # Evaluate with timeout
-    return eval_with_timeout(expr)
+    if sum(1 for _ in ast.walk(tree)) > _MAX_CALC_AST_NODES:
+        return None
+    try:
+        result = _validate_calc_number(_eval_calc_node(tree))
+    except _CalcRejected:
+        return None
+    return str(result)
 
 # -----------------------------------------------------------------------------
 class KVCache:
@@ -261,8 +377,8 @@ class Engine:
                     if state.python_expr_tokens:
                         expr = self.tokenizer.decode(state.python_expr_tokens)
                         result = use_calculator(expr)
-                        if result is not None:
-                            result_tokens = self.tokenizer.encode(str(result))
+                        if isinstance(result, str):
+                            result_tokens = self.tokenizer.encode(result)
                             state.forced_tokens.append(output_start)
                             state.forced_tokens.extend(result_tokens)
                             state.forced_tokens.append(output_end)

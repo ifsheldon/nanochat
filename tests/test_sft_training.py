@@ -58,3 +58,26 @@ def test_excluded_examples_count_only_after_processed_batch():
 def test_learning_rate_stays_bounded(fraction):
     rate = sft_lr_multiplier(fraction, 0.1, 0.5, 0.05)
     assert 0 <= rate <= 1
+
+
+def test_planned_epoch_progress_uses_active_updates_and_fixed_iteration_caps():
+    progress = SFTProgress(dataset_size=1000, num_iterations=-1, total_updates=4)
+    assert progress.fraction == 0.0 and not progress.done
+    for idx in range(1, 5):
+        progress.complete_update(SFTDataState(consumed=idx * 250, epoch=1))
+        assert progress.fraction == pytest.approx(idx / 4)
+    assert progress.done and progress.fraction == 1.0
+
+    capped = SFTProgress(dataset_size=1000, num_iterations=10, total_updates=500)
+    for idx in range(1, 11):
+        assert not capped.done
+        capped.complete_update(SFTDataState(consumed=idx * 10, epoch=1))
+        assert capped.fraction == pytest.approx(idx / 10)
+    assert capped.done and capped.fraction == 1.0
+
+    multi_epoch = SFTProgress(dataset_size=10, num_iterations=5, total_updates=2)
+    for idx in range(5):
+        epoch = (idx // 2) + 1
+        multi_epoch.complete_update(SFTDataState(consumed=(idx + 1) * 5, epoch=epoch))
+        assert multi_epoch.epoch == epoch
+    assert multi_epoch.done and multi_epoch.epoch == 3 and multi_epoch.fraction == 1.0

@@ -9,8 +9,10 @@ import torch
 import torch.nn.functional as F
 
 from nanochat.sft_dataloader import (
-    EpisodeShape, episode_mix_chunks, parse_episode_mix, sft_data_loader_bos_bestfit, sft_mixed_episode_loader,
+    EpisodeShape, episode_mix_chunks, parse_episode_mix, plan_sft_epoch,
+    render_sft_planned_updates, sft_data_loader_bos_bestfit, sft_mixed_episode_loader,
 )
+from nanochat.sft_training import SFTLossConfig
 
 
 class TokenizedConversations:
@@ -268,3 +270,186 @@ def test_chat_sft_cli_requires_explicit_crop_long_conversations_choice(tmp_path)
     )
     assert "--crop-long-conversations" in help_out.stdout
     assert "--no-crop-long-conversations" in help_out.stdout
+
+
+def test_planned_epoch_1_short_99_long_uses_every_example_once_and_centers_short():
+    short = conversation(17, start=10)
+    longs = [conversation(97, start=100 + i * 100) for i in range(99)]
+    dataset = [short, *longs]
+    mix = parse_episode_mix("4x1:1,24x1:1")
+    text_length = 4
+    budget_positions = 28 * text_length
+
+    plan = plan_sft_epoch(dataset, TokenizedConversations(), text_length, mix, budget_positions)
+    assert plan.eligible_conversations == 100
+    assert plan.skipped_unsupervised == 0
+    assert plan.planned_updates == 85
+    assert plan.active_updates == 85
+    assert plan.microbatches_by_cycles == {4: 1, 24: 99}
+    assert plan.min_allocated_text_positions == 24 * text_length
+    assert plan.max_allocated_text_positions == 48 * text_length
+
+    long_counts = [sum(1 for mb in u.microbatches if mb.cycles == 24) for u in plan.updates]
+    assert max(long_counts) - min(long_counts) <= 1
+    short_updates = [idx for idx, u in enumerate(plan.updates) if any(mb.cycles == 4 for mb in u.microbatches)]
+    assert short_updates == [42]
+
+    seen_indices = [idx for u in plan.updates for mb in u.microbatches for row in mb.rows for idx in row]
+    assert sorted(seen_indices) == list(range(100))
+    seen_long_indices = [
+        idx for u in plan.updates for mb in u.microbatches if mb.cycles == 24
+        for row in mb.rows for idx in row
+    ]
+    assert seen_long_indices == list(range(1, 100))
+
+    stream = render_sft_planned_updates(plan, dataset, TokenizedConversations(), torch.device("cpu"))
+    rendered_first_tokens = []
+    for _ in range(plan.active_updates):
+        upd = next(stream)
+        for inputs, _ in upd.batches:
+            if inputs.size(1) == 24 * text_length:
+                rendered_first_tokens.append(inputs[0, 1].item())
+    assert rendered_first_tokens == [conv[0][1] for conv in longs]
+
+
+def test_planned_epoch_realistic_mixture_balances_shapes_and_preserves_static_shapes():
+    # Mix short conversations (packing into both 4c and spare space in 12c) plus long surplus.
+    shorts = [conversation(8 + (i % 6), start=100 + i * 20) for i in range(40)]
+    meds = [conversation(30, start=2000 + i * 40) for i in range(6)]
+    longs = [conversation(90, start=5000 + i * 100) for i in range(10)]
+    dataset = [*shorts, *meds, *longs]
+    mix = parse_episode_mix("4x2:2,12x1:1,24x1:1")
+    text_length = 4
+    budget = episode_mix_chunks(mix) * text_length
+
+    plan = plan_sft_epoch(dataset, TokenizedConversations(), text_length, mix, budget)
+    assert plan.eligible_conversations == len(dataset)
+    seen = [idx for u in plan.updates for mb in u.microbatches for row in mb.rows for idx in row]
+    assert sorted(seen) == list(range(len(dataset)))
+
+    for cycles in (12, 24):
+        counts = [sum(1 for mb in u.microbatches if mb.cycles == cycles) for u in plan.updates]
+        assert max(counts) - min(counts) <= 1
+
+    stream = render_sft_planned_updates(plan, dataset, TokenizedConversations(), torch.device("cpu"))
+    expected_shapes = {(s.cycles * text_length, s.batch_size) for s in mix}
+    for _ in range(plan.active_updates):
+        upd = next(stream)
+        for inputs, targets in upd.batches:
+            assert (inputs.size(1), inputs.size(0)) in expected_shapes
+            assert targets.shape == inputs.shape
+
+
+def test_planned_epoch_exact_fit_reproduces_configured_episode_mix():
+    dataset = [
+        *[conversation(5, start=10 + i * 10) for i in range(6)],
+        *[conversation(9, start=100 + i * 10) for i in range(4)],
+        *[conversation(13, start=200 + i * 20) for i in range(2)],
+    ]
+    mix = parse_episode_mix("1x3:1,2x2:1,3x1:1")
+    budget = episode_mix_chunks(mix) * 4
+    plan = plan_sft_epoch(dataset, TokenizedConversations(), 4, mix, budget)
+    assert plan.complete_base_updates == 2
+    assert plan.surplus_long_rows_by_cycles == {2: 0, 3: 0}
+    assert plan.active_updates == 2
+    for upd in plan.updates:
+        assert [(mb.cycles, mb.batch_size) for mb in upd.microbatches] == [(1, 3), (2, 2), (3, 1)]
+
+
+def test_planned_epoch_skips_unsupervised_pads_tail_and_filters_zero_weight_updates():
+    unsupervised = ([0, 1, 2], [0, 0, 0])
+    # 11x1c, 1x2c, 1x3c on 1x3:2,2x1:1,3x1:1 (B=11 chunks) -> update 0 has only 1x3 rows (including padded tail).
+    dataset = [
+        unsupervised,
+        *[conversation(5, start=10 + i * 10) for i in range(11)],
+        conversation(9, start=200),
+        conversation(13, start=300),
+    ]
+    mix = parse_episode_mix("1x3:2,2x1:1,3x1:1")
+    text_length = 4
+    budget = episode_mix_chunks(mix) * text_length
+
+    loss_cfg = SFTLossConfig.parse("group-token", "1:0.0,2:0.5,3:0.5", (1, 2, 3))
+    plan = plan_sft_epoch(dataset, TokenizedConversations(), text_length, mix, budget, loss_config=loss_cfg)
+    assert plan.skipped_unsupervised == 1
+    assert plan.eligible_conversations == 13
+    assert plan.planned_updates == 2
+    assert plan.skipped_zero_weight_updates == 1
+    assert plan.active_updates == 1
+    # Ensure BOS-padded tail row exists in the 4x(1x3) packing (11 rows -> 3 full + 1 tail with 2 real + 1 BOS pad).
+    plan_all = plan_sft_epoch(dataset, TokenizedConversations(), text_length, mix, budget)
+    assert plan_all.planned_updates == 2
+    assert all(mb.cycles == 1 for mb in plan_all.updates[0].microbatches)
+    padded_mbs = [mb for u in plan_all.updates for mb in u.microbatches if () in mb.rows]
+    assert len(padded_mbs) == 1
+    stream = render_sft_planned_updates(plan_all, dataset, TokenizedConversations(), torch.device("cpu"))
+    upd0 = next(stream)
+    upd1 = next(stream)
+    assert upd0.non_padding_text_positions == upd0.allocated_text_positions
+    assert upd1.non_padding_text_positions < upd1.allocated_text_positions
+    assert upd1.data_state.consumed == len(dataset)
+
+    only_1c_dataset = [conversation(5, start=10 + i * 10) for i in range(6)]
+    with pytest.raises(ValueError, match="positive loss weight"):
+        plan_sft_epoch(only_1c_dataset, TokenizedConversations(), text_length, mix, budget, loss_config=loss_cfg)
+
+
+def test_three_bucket_fifo_pops_oldest_from_middle_bucket_when_longest_empty():
+    # Bucket 0 (1c <= 5), Bucket 1 (2c <= 9), Bucket 2 (4c <= 17). Longest bucket is empty.
+    short = conversation(5, start=1)
+    three_mix = parse_episode_mix("1x1:1,2x1:1,4x1:1")
+    # 2c consumes med1; then 4c (bucket 2 empty!) MUST open FIFO with med2_older (len 6), not med3_newer (len 8).
+    med1 = conversation(7, start=10)
+    med2_older = conversation(6, start=30)
+    med3_newer = conversation(8, start=50)
+    ds = [short, med1, med2_older, med3_newer]
+
+    plan3 = plan_sft_epoch(ds, TokenizedConversations(), 4, three_mix, 7 * 4)
+    row_4c = [mb.rows[0] for u in plan3.updates for mb in u.microbatches if mb.cycles == 4][0]
+    assert row_4c[0] == 2  # med2_older (index 2), NOT med3_newer (index 3)
+
+    stream3 = sft_mixed_episode_loader(ds, TokenizedConversations(), 4, three_mix, torch.device("cpu"), buffer_size=4)
+    next(stream3)  # 1c -> short
+    next(stream3)  # 2c -> med1
+    x4, _, _ = next(stream3)  # 4c -> opens FIFO with med2_older (start=30)
+    assert x4[0, :6].tolist() == med2_older[0]
+
+
+def test_streaming_loader_bounded_reads_and_non_wrapping_validation():
+    reads = {"count": 0}
+
+    class CountingDataset:
+        def __init__(self, items):
+            self.items = items
+
+        def __len__(self):
+            return len(self.items)
+
+        def __getitem__(self, idx):
+            reads["count"] += 1
+            return self.items[idx]
+
+    short = conversation(5, start=1)
+    longs = [conversation(12, start=20 + i * 20) for i in range(9)]
+    ds2 = CountingDataset([short, *longs])
+    loader_long_only = sft_mixed_episode_loader(ds2, TokenizedConversations(), 4, parse_episode_mix("2x1:1,4x1:9"), torch.device("cpu"), buffer_size=10)
+    next(loader_long_only)  # 1st batch (4x1) reads all 10 items once
+    reads_after_first = reads["count"]
+    for _ in range(3):
+        x, _, _ = next(loader_long_only)
+        assert x.shape == (1, 16)
+    assert reads["count"] == reads_after_first == 10
+
+    # Non-wrapping cursor never repeats validation examples.
+    reads["count"] = 0
+    val_ds = CountingDataset([short, longs[0], longs[1]])
+    val_loader = sft_mixed_episode_loader(
+        val_ds, TokenizedConversations(), 4, parse_episode_mix("2x1:1,4x1:1"),
+        torch.device("cpu"), buffer_size=10, allow_wrap=False,
+    )
+    assert next(val_loader)[0].shape == (1, 8)
+    assert next(val_loader)[0].shape == (1, 16)
+    assert reads["count"] == 3
+    with pytest.raises(StopIteration):
+        next(val_loader)
+    assert reads["count"] == 3

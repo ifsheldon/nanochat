@@ -71,19 +71,31 @@ class SFTProgress:
     step: int = 0
     consumed: int = 0
     epoch: int = 1
+    total_updates: int | None = None
 
     def __post_init__(self):
         if self.dataset_size <= 0 or (self.num_iterations != -1 and self.num_iterations <= 0):
             raise ValueError("SFT requires a nonempty dataset and a positive update limit or -1 for one epoch")
+        if self.total_updates is not None and self.total_updates <= 0:
+            raise ValueError("SFT requires at least one planned update")
 
     @property
     def fraction(self):
-        value = self.step / self.num_iterations if self.num_iterations > 0 else self.consumed / self.dataset_size
+        if self.num_iterations > 0:
+            value = self.step / self.num_iterations
+        elif self.total_updates is not None:
+            value = self.step / self.total_updates
+        else:
+            value = self.consumed / self.dataset_size
         return min(max(value, 0.0), 1.0)
 
     @property
     def done(self):
-        return self.step >= self.num_iterations if self.num_iterations > 0 else self.consumed >= self.dataset_size
+        if self.num_iterations > 0:
+            return self.step >= self.num_iterations
+        if self.total_updates is not None:
+            return self.step >= self.total_updates
+        return self.consumed >= self.dataset_size
 
     def complete_update(self, data_state):
         self.step += 1

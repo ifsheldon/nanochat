@@ -480,6 +480,85 @@ def test_post_journal_rename_failure_retains_staging_for_recovery(tmp_path, monk
     assert checkpoint_is_complete(directory, 2, load_optimizer=True)
 
 
+def test_unified_selector_prefers_newer_latest_or_numbered_tie_and_opens_latest_once(tmp_path, monkeypatch):
+    from nanochat.rlm_checkpoints import select_and_load_rlm_checkpoint
+    from nanochat.rlm_latest import LatestCheckpoint, LatestCheckpointError
+
+    monkeypatch.delenv("NANOCHAT_CHECKPOINT_RESERVE_GB", raising=False)
+    directory = tmp_path / "checkpoints"
+    directory.mkdir()
+    latest = LatestCheckpoint(directory)
+
+    def make_meta(step):
+        return {
+            "model_type": "rlm", "step": step,
+            "model_config": {"text_length": 4, "memory_tokens": 2, "sequence_len": 9, "vocab_size": 32,
+                             "n_layer": 1, "n_head": 2, "n_kv_head": 2, "n_embd": 32, "window_pattern": "L"},
+            "training_config": {"total_batch_size": 8, "device_batch_size": 1, "cycles": 2},
+            "text_tokens": 8 * step, "supervised_tokens": 10 * step, "internal_positions": 14 * step,
+            "tokenizer_sha256": "a" * 64, "dataloader_state_dict": {"epoch": 1, "pq_idx": 0, "rg_idx": step, "global_rg_idx": step},
+            "rng_state": {"cpu": torch.get_rng_state().tolist(), "cuda": None},
+            "memory_contract": {"gradient_horizon": 2}, "data_resume": "approximate_row_group",
+            "run_contract": {
+                "model_config": {"text_length": 4, "memory_tokens": 2, "sequence_len": 9, "vocab_size": 32,
+                                 "n_layer": 1, "n_head": 2, "n_kv_head": 2, "n_embd": 32, "window_pattern": "L"},
+                "training_config": {"total_batch_size": 8, "device_batch_size": 1, "cycles": 2},
+                "tokenizer_sha256": "a" * 64, "device_type": "cpu",
+            },
+        }
+
+    def state_for(step):
+        model = {"weight": torch.tensor([float(step)], dtype=torch.float32)}
+        optim = {"state": {0: {"step": torch.tensor(step), "momentum": torch.ones(2)}}, "param_groups": [{"kind": "adamw", "params": [0]}]}
+        return model, optim, make_meta(step)
+
+    # Numbered step 2 and newer latest.pt at step 4.
+    save_numbered_checkpoint(directory, 2, *state_for(2))
+    latest.save(*state_for(4))
+
+    loads = []
+    orig_load_cpu_mapped = LatestCheckpoint.load_cpu_mapped
+
+    def spy_load_cpu_mapped(self, *, require_owner=True):
+        loads.append(require_owner)
+        return orig_load_cpu_mapped(self, require_owner=require_owner)
+
+    monkeypatch.setattr(LatestCheckpoint, "load_cpu_mapped", spy_load_cpu_mapped)
+
+    # Read-only selection works even when directory/file UID differs from geteuid().
+    with monkeypatch.context() as other_uid:
+        other_uid.setattr(os, "geteuid", lambda: os.getuid() + 1000)
+        model_state, opt_state, meta, info = select_and_load_rlm_checkpoint(directory, None, "cpu", load_optimizer=False)
+        assert info["source"] == "latest" and meta["step"] == 4
+        assert opt_state is None
+        assert model_state["weight"].item() == 4.0
+        assert loads == [False]
+
+    loads.clear()
+    model_state, opt_state, meta, info = select_and_load_rlm_checkpoint(directory, None, "cpu", load_optimizer=True)
+    assert info["source"] == "latest" and info["optimizer_path"] == str(latest.path) and meta["step"] == 4
+    assert opt_state["state"][0]["step"].item() == 4
+    assert loads == [False]  # Single open of latest.pt!
+
+    # Explicit step=2 loads numbered checkpoint even when latest.pt is newer.
+    model_state, opt_state, meta, info = select_and_load_rlm_checkpoint(directory, 2, "cpu", load_optimizer=True)
+    assert info["source"] == "numbered" and meta["step"] == 2
+    assert opt_state["state"][0]["step"].item() == 2
+
+    # On tie (numbered step 4 == latest.pt step 4), selector prefers complete numbered checkpoint.
+    save_numbered_checkpoint(directory, 4, *state_for(4))
+    model_state, opt_state, meta, info = select_and_load_rlm_checkpoint(directory, None, "cpu", load_optimizer=True)
+    assert info["source"] == "numbered" and meta["step"] == 4
+
+    # Symlinked latest.pt is still rejected in read-only mode.
+    outside = tmp_path / "outside.pt"
+    outside.write_bytes(latest.path.read_bytes())
+    latest.path.unlink()
+    latest.path.symlink_to(outside)
+    with pytest.raises(LatestCheckpointError, match="symlink|symbolic"):
+        select_and_load_rlm_checkpoint(directory, None, "cpu", load_optimizer=False)
+
+
 def test_numbered_publication_is_durable_before_old_checkpoint_deletion(tmp_path, monkeypatch):
     directory = tmp_path / "checkpoints"
     durable_publish(directory, 1)

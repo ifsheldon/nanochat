@@ -399,3 +399,42 @@ def test_eval_rejects_existing_output_before_loading(tmp_path, monkeypatch, syml
         assert not output_path.exists()
     else:
         assert output_path.read_text() == "original"
+
+
+def test_load_rlm_checkpoint_selects_newer_latest_and_honors_explicit_step(tmp_path, monkeypatch):
+    from nanochat.rlm_latest import LatestCheckpoint
+
+    install_test_tokenizer(tmp_path, monkeypatch)
+    monkeypatch.delenv("NANOCHAT_CHECKPOINT_RESERVE_GB", raising=False)
+    torch.manual_seed(77)
+    model_step2 = tiny_model().eval()
+    model_step4 = tiny_model().eval()
+    with torch.no_grad():
+        model_step4.summary_embedding.fill_(0.42)
+    checkpoint_dir = tmp_path / "checkpoint"
+    save_checkpoint(checkpoint_dir, 2, model_step2.state_dict(), None, checkpoint_metadata(model_step2, step=2))
+
+    training_config = {"total_batch_size": 8, "device_batch_size": 1, "cycles": 2}
+    latest_meta = {
+        "model_type": "rlm", "step": 4,
+        "model_config": asdict(model_step4.config), "training_config": training_config,
+        "text_tokens": 32, "supervised_tokens": 40, "internal_positions": 56,
+        "tokenizer_sha256": tokenizer_fingerprint(),
+        "dataloader_state_dict": {"epoch": 1, "pq_idx": 0, "rg_idx": 4, "global_rg_idx": 4},
+        "rng_state": {"cpu": torch.get_rng_state().tolist(), "cuda": None},
+        "memory_contract": {"gradient_horizon": 2}, "data_resume": "approximate_row_group",
+        "run_contract": {
+            "model_config": asdict(model_step4.config), "training_config": training_config,
+            "tokenizer_sha256": tokenizer_fingerprint(), "device_type": "cpu",
+        },
+    }
+    opt = {"state": {0: {"step": torch.tensor(4), "exp_avg": torch.ones(2)}}, "param_groups": [{"kind": "adamw", "params": [0]}]}
+    LatestCheckpoint(checkpoint_dir).save(model_step4.state_dict(), opt, latest_meta)
+
+    loaded_default, _, meta_default = load_rlm_checkpoint(checkpoint_dir, None, torch.device("cpu"))
+    assert meta_default["step"] == 4
+    torch.testing.assert_close(loaded_default.summary_embedding, model_step4.summary_embedding, rtol=0, atol=0)
+
+    loaded_explicit, _, meta_explicit = load_rlm_checkpoint(checkpoint_dir, 2, torch.device("cpu"))
+    assert meta_explicit["step"] == 2
+    torch.testing.assert_close(loaded_explicit.summary_embedding, model_step2.summary_embedding, rtol=0, atol=0)

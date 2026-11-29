@@ -38,12 +38,6 @@ def _file_identity(status):
     return status.st_dev, status.st_ino, status.st_mtime_ns, status.st_size
 
 
-def _read_bundle(stream, device, *, metadata_only=False):
-    # The descriptor pins the verified inode across an atomic path replacement.
-    source = f"/proc/self/fd/{stream.fileno()}" if metadata_only else stream
-    return _bundle(torch.load(source, map_location=device, weights_only=True, mmap=metadata_only))
-
-
 def _states_equal(actual, expected):
     if type(actual) is not type(expected):
         return False
@@ -147,38 +141,44 @@ class LatestCheckpoint:
     def milestone_path(self):
         return self.checkpoint_dir / "pretrain-90pct.pt"
 
-    def _directory_fd(self):
+    def _directory_fd(self, *, require_owner=True):
         try:
             descriptor = _open_directory(self.checkpoint_dir)
         except CheckpointRetentionError as exc:
             raise LatestCheckpointError(str(exc)) from exc
-        if os.fstat(descriptor).st_uid != os.geteuid():
+        if require_owner and os.fstat(descriptor).st_uid != os.geteuid():
             os.close(descriptor)
             raise LatestCheckpointError(f"Checkpoint directory must be owned by the current user: {self.checkpoint_dir}")
         return descriptor
 
     @staticmethod
-    def _require_owned_file(status, name, *, nonempty=True):
-        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.geteuid() or status.st_nlink != 1:
+    def _require_regular_file(status, name, *, nonempty=True, require_owner=True):
+        if not stat.S_ISREG(status.st_mode):
+            raise LatestCheckpointError(f"Checkpoint file must be a regular file without symlinks: {name}")
+        if require_owner and (status.st_uid != os.geteuid() or status.st_nlink != 1):
             raise LatestCheckpointError(f"Checkpoint file must be an owned regular file without symlinks or hardlinks: {name}")
         if nonempty and status.st_size <= 0:
             raise LatestCheckpointError(f"Checkpoint file must be nonempty: {name}")
 
-    def _inspect_file(self, directory_fd, name):
+    @classmethod
+    def _require_owned_file(cls, status, name, *, nonempty=True):
+        cls._require_regular_file(status, name, nonempty=nonempty, require_owner=True)
+
+    def _inspect_file(self, directory_fd, name, *, require_owner=True):
         try:
             status = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
         except FileNotFoundError:
             return None
-        self._require_owned_file(status, self.checkpoint_dir / name)
+        self._require_regular_file(status, self.checkpoint_dir / name, require_owner=require_owner)
         return status
 
-    def _inspect_latest(self, directory_fd):
-        return self._inspect_file(directory_fd, self.path.name)
+    def _inspect_latest(self, directory_fd, *, require_owner=True):
+        return self._inspect_file(directory_fd, self.path.name, require_owner=require_owner)
 
-    def exists(self):
-        directory_fd = self._directory_fd()
+    def exists(self, *, require_owner=True):
+        directory_fd = self._directory_fd(require_owner=require_owner)
         try:
-            return self._inspect_latest(directory_fd) is not None
+            return self._inspect_latest(directory_fd, require_owner=require_owner) is not None
         except OSError as exc:
             raise LatestCheckpointError(f"Cannot inspect latest checkpoint {self.path}: {exc}") from exc
         finally:
@@ -251,12 +251,14 @@ class LatestCheckpoint:
             finally:
                 os.close(directory_fd)
 
-    def _load(self, device, *, metadata_only=False, name="latest.pt"):
-        directory_fd = self._directory_fd()
+    def _load(self, device, *, metadata_only=False, name="latest.pt", require_owner=True):
+        directory_fd = self._directory_fd(require_owner=require_owner)
         try:
             descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
             with os.fdopen(descriptor, "rb") as stream:
-                self._require_owned_file(os.fstat(stream.fileno()), self.checkpoint_dir / name)
+                self._require_regular_file(
+                    os.fstat(stream.fileno()), self.checkpoint_dir / name, require_owner=require_owner,
+                )
                 return _read_bundle(stream, device, metadata_only=metadata_only)
         except Exception as exc:
             raise LatestCheckpointError(f"Cannot load checkpoint {self.checkpoint_dir / name}: {exc}") from exc
@@ -266,13 +268,13 @@ class LatestCheckpoint:
     def load(self, device):
         return self._load(device)
 
-    def load_cpu_mapped(self):
+    def load_cpu_mapped(self, *, require_owner=True):
         """Map the verified complete bundle before copying a worker's partition."""
-        return self._load(torch.device("cpu"), metadata_only=True)
+        return self._load(torch.device("cpu"), metadata_only=True, require_owner=require_owner)
 
-    def metadata(self):
+    def metadata(self, *, require_owner=True):
         """Read resume metadata without allocating the model/optimizer storage."""
-        return self._load(torch.device("cpu"), metadata_only=True)[2]
+        return self._load(torch.device("cpu"), metadata_only=True, require_owner=require_owner)[2]
 
     def verify_milestone(self, step=None):
         """Read the retained checkpoint metadata, optionally requiring an update."""

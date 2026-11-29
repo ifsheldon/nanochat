@@ -8,10 +8,10 @@ from pathlib import Path
 
 import torch
 
-from nanochat.checkpoint_manager import find_last_step, load_checkpoint
 from nanochat.common import COMPUTE_DTYPE, get_base_dir
 from nanochat.engine import KVCache, RowState, sample_next_token, use_calculator
 from nanochat.rlm import CycleOutput, RLMConfig, RecurrentGPT
+from nanochat.rlm_checkpoints import select_and_load_rlm_checkpoint
 from nanochat.tokenizer import RustBPETokenizer, get_tokenizer
 
 
@@ -25,20 +25,12 @@ def tokenizer_fingerprint() -> str:
     return digest.hexdigest()
 
 
-def load_rlm_checkpoint(
-    checkpoint_dir: Path, step: int | None, device: torch.device,
-) -> tuple[RecurrentGPT, RustBPETokenizer, dict]:
-    """Load the exact RLM contract; tokenizer and state mismatches are errors.
-
-    Saved master-weight precision is preserved by assigning checkpoint tensors.
-    CPU evaluation promotes reduced-precision weights to FP32 without rounding
-    FP32 master weights through the initialization dtype.
-    """
-    if step is None:
-        step = find_last_step(checkpoint_dir)
-    if step < 0:
-        raise ValueError("Checkpoint step must be nonnegative")
-    state, _, metadata = load_checkpoint(checkpoint_dir, step, device)
+def _load_rlm_checkpoint_impl(
+    checkpoint_dir: Path, step: int | None, device: torch.device, *, load_optimizer: bool = False,
+) -> tuple[RecurrentGPT, RustBPETokenizer, dict, dict | None, dict]:
+    state, optimizer_state, metadata, source_info = select_and_load_rlm_checkpoint(
+        checkpoint_dir, step, device, load_optimizer=load_optimizer,
+    )
     if metadata.get("model_type") != "rlm":
         raise ValueError("Checkpoint model_type must be 'rlm'")
     if not isinstance(metadata.get("model_config"), dict):
@@ -60,7 +52,29 @@ def load_rlm_checkpoint(
     model.init_weights()
     model.load_state_dict(state, strict=True, assign=True)
     model.eval()
+    return model, tokenizer, metadata, optimizer_state, source_info
+
+
+def load_rlm_checkpoint(
+    checkpoint_dir: Path, step: int | None, device: torch.device,
+) -> tuple[RecurrentGPT, RustBPETokenizer, dict]:
+    """Load the exact RLM contract; tokenizer and state mismatches are errors.
+
+    Saved master-weight precision is preserved by assigning checkpoint tensors.
+    CPU evaluation promotes reduced-precision weights to FP32 without rounding
+    FP32 master weights through the initialization dtype.
+    """
+    model, tokenizer, metadata, _, _ = _load_rlm_checkpoint_impl(
+        checkpoint_dir, step, device, load_optimizer=False,
+    )
     return model, tokenizer, metadata
+
+
+def load_rlm_checkpoint_with_optimizer(
+    checkpoint_dir: Path, step: int | None, device: torch.device,
+) -> tuple[RecurrentGPT, RustBPETokenizer, dict, dict | None, dict]:
+    """Load an RLM checkpoint and its matching optimizer state from the same publication."""
+    return _load_rlm_checkpoint_impl(checkpoint_dir, step, device, load_optimizer=True)
 
 
 class RLMGenerator:

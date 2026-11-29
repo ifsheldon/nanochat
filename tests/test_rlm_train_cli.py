@@ -485,30 +485,88 @@ def test_repeated_checkpoint_failures_report_missing_or_stale_latest(training_en
     output_dir = tmp_path / "stale-latest"
     save = LatestCheckpoint.save
 
-    def fail_after_first(self, model, optimizer, metadata):
+    def fail_through_final(self, model, optimizer, metadata):
         if metadata["step"] >= first_failed_step:
             raise OSError("simulated persistent checkpoint failure")
         return save(self, model, optimizer, metadata)
 
-    monkeypatch.setattr(LatestCheckpoint, "save", fail_after_first)
-    attempt = run_attempt(arguments(
-        monkeypatch, output_dir, "--checkpoint-mode", checkpoint_mode, "--num-iterations", "3",
-    ), "complete")
+    monkeypatch.setattr(LatestCheckpoint, "save", fail_through_final)
+    with pytest.raises(RuntimeError, match="Final checkpoint latest.pt publication failed at step 3"):
+        run_attempt(arguments(
+            monkeypatch, output_dir, "--checkpoint-mode", checkpoint_mode, "--num-iterations", "3",
+        ), "failed-final")
     latest = LatestCheckpoint(output_dir / "checkpoints")
     if first_failed_step == 1:
         assert not latest.exists()
     else:
         assert latest.metadata()["step"] == 1
-    result = json.loads((attempt / "result.json").read_text())
-    assert result["status"] == "completed" and result["completed_updates"] == 3
-    expected_latest_step = None if first_failed_step == 1 else 1
-    expected_lag = None if first_failed_step == 1 else 2
-    for status in (result["checkpoint_measurements"][-1], result["checkpoint_status"]):
-        assert status["latest_step"] == expected_latest_step
-        assert status["latest_lag_completed_updates"] == expected_lag
+    assert not (output_dir / "result.json").exists()
+    assert not (output_dir / "attempts" / "failed-final" / "result.json").exists()
     warnings = [record for record in caplog.records if record.getMessage().startswith('{"checkpoint_warning":')]
     assert len(warnings) == 4 - first_failed_step
     assert all(record.levelno == logging.WARNING for record in warnings)
+
+
+def test_final_numbered_failure_reports_repair_needed_and_terminal_repair_finishes_with_zero_updates(
+    training_environment, tmp_path, monkeypatch,
+):
+    import nanochat.rlm_checkpoints as retention_module
+    from nanochat.rlm_latest import LatestCheckpoint
+
+    output_dir = tmp_path / "terminal-repair"
+    checkpoint_dir = output_dir / "checkpoints"
+    latest = LatestCheckpoint(checkpoint_dir)
+    save_numbered = retention_module.save_numbered_checkpoint
+
+    def fail_step4_numbered(directory, step, model_data, optimizer_data, metadata):
+        if step == 4:
+            raise OSError("simulated final numbered checkpoint failure")
+        return save_numbered(directory, step, model_data, optimizer_data, metadata)
+
+    with monkeypatch.context() as injected:
+        injected.setattr("nanochat.rlm_checkpointing.save_numbered_checkpoint", fail_step4_numbered)
+        attempt = run_attempt(arguments(
+            monkeypatch, output_dir, "--checkpoint-mode", "sync", "--save-every", "2", "--num-iterations", "4",
+        ), "initial")
+    result = json.loads((attempt / "result.json").read_text())
+    assert result["status"] == "completed"
+    assert result["completed_updates"] == 4
+    assert result["numbered_publication_repair_needed"] is True
+    assert result["checkpoint_status"]["latest_step"] == 4
+    assert result["checkpoint_status"]["numbered_publication_repair_needed"] is True
+    assert latest.metadata()["step"] == 4
+    assert published_steps(output_dir) == [2]
+
+    # Clear failure and retry at horizon 4: must repair numbered step 4 without allocating model/optimizer/compile/loader.
+    monkeypatch.setattr(rlm_module.RecurrentGPT, "to_empty", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("model must not allocate")))
+    monkeypatch.setattr(training_module, "build_optimizer", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("optimizer must not build")))
+    monkeypatch.setattr(torch, "compile", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("torch.compile must not run")))
+    monkeypatch.setattr(dataloader_module, "tokenizing_distributed_data_loader_with_state_bos_bestfit", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("loader must not open")))
+
+    repair1 = run_attempt(arguments(
+        monkeypatch, output_dir, "--checkpoint-mode", "sync", "--save-every", "2", "--num-iterations", "4", "--resume-latest",
+    ), "repair-1")
+    r1 = json.loads((repair1 / "result.json").read_text())
+    assert r1["status"] == "completed" and r1["attempt_updates"] == 0 and r1["completed_updates"] == 4
+    assert r1["numbered_publication_repair_needed"] is False
+    assert r1["text_tokens"] == result["text_tokens"]
+    assert r1["supervised_tokens"] == result["supervised_tokens"]
+    assert published_steps(output_dir) == [2, 4]
+    assert checkpoint_module.checkpoint_is_complete(checkpoint_dir, 4, load_optimizer=True)
+
+    # Retrying a second time at horizon 4 stays idempotent with zero updates.
+    repair2 = run_attempt(arguments(
+        monkeypatch, output_dir, "--checkpoint-mode", "sync", "--save-every", "2", "--num-iterations", "4", "--resume-latest",
+    ), "repair-2")
+    r2 = json.loads((repair2 / "result.json").read_text())
+    assert r2["status"] == "completed" and r2["attempt_updates"] == 0 and r2["completed_updates"] == 4
+    assert (r2["text_tokens"], r2["supervised_tokens"]) == (result["text_tokens"], result["supervised_tokens"])
+
+    # step > endpoint is rejected cleanly.
+    with pytest.raises(ValueError, match="exceeds configured training endpoint"):
+        run_attempt(arguments(
+            monkeypatch, output_dir, "--num-iterations", "3", "--resume-latest",
+        ), "too-short")
 
 
 @pytest.mark.parametrize("checkpoint_mode", ["sync", "async"])
@@ -885,6 +943,24 @@ def test_rlm_resume_rejects_wrong_step_milestone_and_repairs_from_numbered_witho
     ), "finish-without-latest")
     assert store_earned.metadata()["step"] == 4
     assert store_earned.verify_milestone(3)["step"] == 3
+
+
+def test_rlm_train_passes_inventory_matches_on_resume(training_environment, tmp_path, monkeypatch):
+    seen = []
+
+    def tracking_loader(tokenizer, batch_size, sequence_length, *, split, device, resume_state_dict, inventory_matches=False):
+        seen.append(inventory_matches)
+        yield from stochastic_loader(
+            tokenizer, batch_size, sequence_length, split=split, device=device, resume_state_dict=resume_state_dict,
+        )
+
+    monkeypatch.setattr(dataloader_module, "tokenizing_distributed_data_loader_with_state_bos_bestfit", tracking_loader)
+    output_dir = tmp_path / "inv-check"
+    run_attempt(arguments(monkeypatch, output_dir, "--stop-after-step", "2"), "fresh")
+    run_attempt(arguments(monkeypatch, output_dir, "--resume-latest", "--stop-after-step", "3"), "same-inv")
+    monkeypatch.setattr(rlm_train, "dataset_inventory", lambda: {"sha256": "changed-inv", "files": []})
+    run_attempt(arguments(monkeypatch, output_dir, "--resume-latest"), "diff-inv")
+    assert seen == [False, True, False]
 
 
 def test_resume_preserves_cumulative_counts_when_batch_and_cycles_change(training_environment, tmp_path, monkeypatch):

@@ -172,7 +172,7 @@ def _validate_resume_contract(requested_config, tokenizer_sha256, metadata):
 
 def run(args, attempt, runtime=None):
     import torch
-    from nanochat.checkpoint_manager import checkpoint_is_complete
+    from nanochat.checkpoint_manager import checkpoint_is_complete, load_checkpoint
     from nanochat.rlm_checkpoints import recover_numbered_checkpoint, save_numbered_checkpoint
     from nanochat.rlm_checkpointing import CheckpointWriter
     from nanochat.common import COMPUTE_DTYPE, get_base_dir
@@ -228,6 +228,7 @@ def run(args, attempt, runtime=None):
     model_config = profile.model_config(
         vocab_size=tokenizer.get_vocab_size(), activation_checkpointing=args.activation_checkpointing,
     )
+    endpoint = args.stop_after_step or args.num_iterations
     latest_checkpoint = LatestCheckpoint(checkpoint_dir) if args.mode == "train" else None
 
     def admit_checkpoint():
@@ -239,8 +240,15 @@ def run(args, attempt, runtime=None):
             if args.resume_latest:
                 metadata = latest_checkpoint.metadata()
                 step = metadata["step"]
+                if metadata.get("model_type") != "rlm":
+                    raise ValueError("Resume requires an RLM checkpoint at the requested completed update")
+                _validate_resume_contract(model_config, tokenizer_sha256, metadata)
+                if step > endpoint:
+                    raise ValueError(f"Checkpoint completed update {step} exceeds configured training endpoint {endpoint}")
             else:
                 step = args.resume_from_step
+                if step > endpoint:
+                    raise ValueError(f"Checkpoint completed update {step} exceeds configured training endpoint {endpoint}")
                 meta_path = checkpoint_dir / f"meta_{step:06d}.json"
                 if meta_path.is_file() and not meta_path.is_symlink():
                     pre_meta = json.loads(meta_path.read_text())
@@ -388,10 +396,91 @@ def run(args, attempt, runtime=None):
             } if config.input_embedding_freeze is not InputEmbeddingFreeze.NONE else None,
         }))
 
+    if resuming and step == endpoint:
+        def terminal_repair():
+            with MemoryMonitor(os.environ.get("NANOCHAT_MIN_SYSTEM_AVAILABLE_GB")) as repair_monitor:
+                repair_monitor.require_available(step)
+                if args.resume_latest:
+                    repaired_numbered = False
+                    if not checkpoint_is_complete(checkpoint_dir, step, load_optimizer=True):
+                        model_data, optimizer_data, loaded_meta = latest_checkpoint.load_cpu_mapped()
+                        if loaded_meta != metadata:
+                            raise ValueError("Resume checkpoint metadata changed after admission")
+                        save_numbered_checkpoint(checkpoint_dir, step, model_data, optimizer_data, metadata)
+                        del model_data, optimizer_data
+                        write_json(attempt / "checkpoint-repair.json", {"step": step, "source": "latest.pt"})
+                        repaired_numbered = True
+                    if repaired_numbered or metadata.get("numbered_checkpoint", False):
+                        record_checkpoint_retention(checkpoint_dir, step, args.keep_checkpoints, attempt)
+                    if milestone_step and step == milestone_step:
+                        latest_checkpoint.preserve_milestone(step)
+                else:
+                    if not checkpoint_is_complete(checkpoint_dir, step, load_optimizer=True):
+                        raise FileNotFoundError(f"Numbered checkpoint at step {step} is incomplete: {checkpoint_dir}")
+                    if milestone_step and step == milestone_step:
+                        model_data, optimizer_data, loaded_meta = load_checkpoint(
+                            checkpoint_dir, step, torch.device("cpu"), load_optimizer=True,
+                        )
+                        if loaded_meta != metadata:
+                            raise ValueError("Resume checkpoint metadata changed after admission")
+                        latest_checkpoint.preserve_milestone_from_snapshot(
+                            step, model_data, optimizer_data, loaded_meta,
+                        )
+                        del model_data, optimizer_data
+                synchronize(device)
+                repair_monitor.require_available(step)
+                latest_step_on_disk = latest_checkpoint.metadata()["step"] if latest_checkpoint.exists() else None
+                return repair_monitor.minimum_observed / 1e9, latest_step_on_disk
+
+        min_sys_gb, latest_step_on_disk = runtime.primary(terminal_repair, "terminal checkpoint repair")
+        with torch.device("meta"):
+            parameter_counts = RecurrentGPT(model_config).num_scaling_params()
+        setup_metrics = runtime.aggregate_metrics(
+            runtime.collective(lambda: cuda_metrics(device), "setup memory metrics"),
+        )
+        checkpoint_status = {
+            "mode": args.checkpoint_mode,
+            "completed_step": step,
+            "latest_path": str(latest_checkpoint.path),
+            "latest_step": latest_step_on_disk,
+            "latest_lag_completed_updates": None if latest_step_on_disk is None else step - latest_step_on_disk,
+            "pending_step": None,
+            "numbered_publication_repair_needed": False,
+        }
+        report = {
+            "status": "completed" if step == args.num_iterations else "paused",
+            "mode": args.mode, "world_size": runtime.world_size,
+            "completed_updates": step, "attempt_updates": 0,
+            "parameter_counts": parameter_counts,
+            "text_tokens": metadata["text_tokens"],
+            "supervised_tokens": metadata["supervised_tokens"],
+            "peak_cuda_reserved_gb": setup_metrics["cuda_peak_reserved_gb"],
+            "peak_cuda_allocated_gb": setup_metrics["cuda_peak_allocated_gb"],
+            "minimum_system_available_gb": min_sys_gb,
+            "within_72gb_training_reserve_target": setup_metrics["cuda_peak_reserved_gb"] <= 72 if device.type == "cuda" else None,
+            "evaluation_overhead_measured": False,
+            "checkpoint_mode": args.checkpoint_mode,
+            "checkpoint_status": checkpoint_status,
+            "numbered_publication_repair_needed": False,
+            "execution_wall_seconds": 0.0,
+            "checkpoint_overhead_measured": False,
+            "checkpoint_measurements": [],
+            "checkpoint_dir": str(checkpoint_dir),
+            "setup_memory": setup_metrics, "updates": [],
+        }
+        report = runtime.aggregate_metrics(report)
+
+        def record_terminal_result():
+            write_json(attempt / "result.json", report)
+            write_json(args.output_dir / "result.json", report)
+            logger.info("%s", json.dumps({"result": str(attempt / "result.json"), "status": report["status"]}))
+
+        runtime.primary(record_terminal_result, "record final result")
+        return
+
     optimizer_data = None
     model_data = None
     if resuming:
-        endpoint = args.stop_after_step or args.num_iterations
         if step >= endpoint:
             raise ValueError("Resume must continue beyond the checkpoint's completed update")
 
@@ -399,10 +488,8 @@ def run(args, attempt, runtime=None):
             if args.resume_latest:
                 loaded = latest_checkpoint.load_cpu_mapped()
             else:
-                loaded = (
-                    torch.load(checkpoint_dir / f"model_{step:06d}.pt", map_location="cpu", mmap=True),
-                    torch.load(checkpoint_dir / f"optim_{step:06d}_rank0.pt", map_location="cpu", mmap=True),
-                    json.loads((checkpoint_dir / f"meta_{step:06d}.json").read_text()),
+                loaded = load_checkpoint(
+                    checkpoint_dir, step, torch.device("cpu"), load_optimizer=True,
                 )
             if loaded[2] != metadata:
                 raise ValueError("Resume checkpoint metadata changed after admission")
@@ -486,10 +573,13 @@ def run(args, attempt, runtime=None):
             forward_cycle = torch.compile(model.forward_cycle, dynamic=False)
         else:
             forward_cycle = model.forward_cycle
+        saved_inv = (metadata.get("run_contract") or {}).get("data_inventory_sha256") if resuming else None
+        inventory_matches = bool(resuming and saved_inv is not None and saved_inv == inventory["sha256"])
         loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
             tokenizer, args.device_batch_size, args.cycles * profile.text_length,
             split="train", device=device.type,
             resume_state_dict=None if worker_state is None else worker_state["dataloader_state_dict"],
+            inventory_matches=inventory_matches,
         )
         return model, optimizer, decay, initialization_proof, forward_cycle, loader
 
@@ -648,6 +738,13 @@ def run(args, attempt, runtime=None):
             if writer is not None:
                 runtime.collective(lambda: writer.close(completed_step=step), "close checkpoint writer")
                 runtime.collective(record_checkpoint_measurements, "final checkpoint measurements")
+                if writer.status(step)["latest_step"] != step:
+                    last_errors = checkpoint_measurements[-1]["errors"] if checkpoint_measurements else []
+                    detail = "; ".join(f"{err.get('phase')}: {err.get('message')}" for err in last_errors)
+                    raise RuntimeError(
+                        f"Final checkpoint latest.pt publication failed at step {step}"
+                        + (f": {detail}" if detail else "")
+                    )
 
         def finish_execution():
             synchronize(device)
@@ -659,6 +756,16 @@ def run(args, attempt, runtime=None):
     training_peak_reserved = max([setup_metrics["cuda_peak_reserved_gb"]] + [item["cuda_peak_reserved_gb"] for item in updates])
     peak_reserved = max([setup_metrics["cuda_peak_reserved_gb"]] + [item["cuda_peak_reserved_gb"] for item in measurements])
     peak_allocated = max([setup_metrics["cuda_peak_allocated_gb"]] + [item["cuda_peak_allocated_gb"] for item in measurements])
+    numbered_repair_needed = bool(
+        writer is not None
+        and checkpoint_measurements
+        and checkpoint_measurements[-1]["step"] == step
+        and checkpoint_measurements[-1]["numbered"]
+        and not checkpoint_measurements[-1]["numbered_published"]
+    )
+    checkpoint_status = writer.status(step) if writer is not None else None
+    if checkpoint_status is not None:
+        checkpoint_status["numbered_publication_repair_needed"] = numbered_repair_needed
     report = {
         "status": "completed" if step == args.num_iterations else "paused",
         "mode": args.mode, "world_size": runtime.world_size,
@@ -671,7 +778,8 @@ def run(args, attempt, runtime=None):
         "within_72gb_training_reserve_target": training_peak_reserved <= 72 if device.type == "cuda" else None,
         "evaluation_overhead_measured": False,
         "checkpoint_mode": args.checkpoint_mode if writer is not None else None,
-        "checkpoint_status": writer.status(step) if writer is not None else None,
+        "checkpoint_status": checkpoint_status,
+        "numbered_publication_repair_needed": numbered_repair_needed,
         "execution_wall_seconds": execution_wall_seconds,
         "checkpoint_overhead_measured": bool(checkpoint_measurements),
         "checkpoint_measurements": checkpoint_measurements,

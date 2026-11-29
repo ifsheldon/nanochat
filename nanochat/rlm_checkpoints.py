@@ -524,3 +524,81 @@ def save_numbered_checkpoint(checkpoint_dir: Path, step: int, model_data, optimi
             finally:
                 os.close(directory_fd)
 
+
+def select_and_load_rlm_checkpoint(
+    checkpoint_dir: Path, step: int | None, device, *, load_optimizer: bool = False,
+):
+    """Select and load an explicit numbered step or the newest complete RLM checkpoint.
+
+    When step is None, both complete numbered checkpoints and latest.pt (opened
+    read-only with O_NOFOLLOW) are compared by step, preferring a complete
+    numbered checkpoint on a tie. When latest.pt is selected, it is opened once
+    on CPU via mmap; only model tensors are moved to device if load_optimizer is
+    False, and both model and optimizer state are returned from that single open
+    when load_optimizer is True.
+    """
+    import torch
+    from nanochat.checkpoint_manager import checkpoint_is_complete, find_last_step, load_checkpoint
+    from nanochat.rlm_latest import LatestCheckpoint
+
+    root = Path(checkpoint_dir).expanduser().absolute()
+    device = torch.device(device)
+    if not root.exists() and not root.is_symlink():
+        raise FileNotFoundError(f"Checkpoint directory does not exist: {root}")
+    if step is not None:
+        if type(step) is not int or step < 0:
+            raise ValueError("Checkpoint step must be nonnegative")
+        if not checkpoint_is_complete(root, step, load_optimizer=load_optimizer):
+            raise FileNotFoundError(f"Incomplete checkpoint at step {step}: {root}")
+        model_state, optimizer_state, metadata = load_checkpoint(
+            root, step, device, load_optimizer=load_optimizer,
+        )
+        source_info = {
+            "source": "numbered",
+            "step": step,
+            "path": str(root / f"model_{step:06d}.pt"),
+            "optimizer_path": str(root / f"optim_{step:06d}_rank0.pt") if load_optimizer else None,
+        }
+        return model_state, optimizer_state, metadata, source_info
+
+    try:
+        numbered_step = find_last_step(root, load_optimizer=load_optimizer)
+    except FileNotFoundError:
+        numbered_step = None
+
+    latest = LatestCheckpoint(root)
+    if latest.exists(require_owner=False):
+        latest_model, latest_optimizer, latest_metadata = latest.load_cpu_mapped(require_owner=False)
+        latest_step = latest_metadata["step"]
+        if numbered_step is None or latest_step > numbered_step:
+            if device.type == "cpu":
+                model_state = {key: value.clone() for key, value in latest_model.items()}
+            else:
+                model_state = {key: value.to(device=device) for key, value in latest_model.items()}
+            del latest_model
+            if not load_optimizer:
+                del latest_optimizer
+                optimizer_state = None
+            else:
+                optimizer_state = latest_optimizer
+            source_info = {
+                "source": "latest",
+                "step": latest_step,
+                "path": str(latest.path),
+                "optimizer_path": str(latest.path) if load_optimizer else None,
+            }
+            return model_state, optimizer_state, latest_metadata, source_info
+        del latest_model, latest_optimizer
+
+    if numbered_step is None:
+        raise FileNotFoundError(f"No complete checkpoints found in {root}")
+    model_state, optimizer_state, metadata = load_checkpoint(
+        root, numbered_step, device, load_optimizer=load_optimizer,
+    )
+    source_info = {
+        "source": "numbered",
+        "step": numbered_step,
+        "path": str(root / f"model_{numbered_step:06d}.pt"),
+        "optimizer_path": str(root / f"optim_{numbered_step:06d}_rank0.pt") if load_optimizer else None,
+    }
+    return model_state, optimizer_state, metadata, source_info

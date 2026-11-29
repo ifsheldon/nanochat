@@ -455,6 +455,9 @@ def run(args, attempt, runtime=None):
                 decay = muon_initial_decays[0]
             elif (saved_batch := metadata["training_config"].get("total_batch_size")) is not None:
                 decay = decay * math.sqrt(saved_batch / config.total_batch_size)
+            for group in optimizer.param_groups:
+                if group["kind"] == "muon" and "initial_weight_decay" not in group:
+                    group["initial_weight_decay"] = decay
         worker_state = None if metadata is None else resume_worker_state(metadata, runtime.rank, runtime.world_size)
         if worker_state is not None:
             restore_rng(worker_state["rng_state"], device)

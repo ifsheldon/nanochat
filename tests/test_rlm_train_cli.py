@@ -761,6 +761,55 @@ def test_resume_rejects_mismatched_tokenizer_and_missing_sidecar_architecture_ch
         assert list(attempt.iterdir()) == []
 
 
+def test_legacy_muon_checkpoint_persists_reconstructed_initial_weight_decay_across_resumes(
+    training_environment, tmp_path, monkeypatch,
+):
+    from nanochat.rlm_latest import LatestCheckpoint
+
+    # Continuous reference run at batch budget 32 from step 2..4 (simulated after resuming legacy step 2).
+    legacy_dir = tmp_path / "legacy"
+    run_attempt(arguments(
+        monkeypatch, legacy_dir, "--total-batch-token-size", "16", "--num-iterations", "4", "--stop-after-step", "2",
+    ), "init-16")
+    latest = LatestCheckpoint(legacy_dir / "checkpoints")
+    model2, opt2, meta2 = latest.load(torch.device("cpu"))
+    # Simulate pre-ee0c8af checkpoint lacking "initial_weight_decay" on Muon groups.
+    for group in opt2["param_groups"]:
+        if group["kind"] == "muon":
+            group.pop("initial_weight_decay", None)
+    latest.save(model2, opt2, meta2)
+
+    # Fork an uninterrupted-at-32 branch starting from the same legacy step 2 -> step 4.
+    cont_dir = tmp_path / "continuous-32"
+    (cont_dir / "checkpoints").mkdir(parents=True)
+    (cont_dir / "run.json").write_bytes((legacy_dir / "run.json").read_bytes())
+    LatestCheckpoint(cont_dir / "checkpoints").save(model2, opt2, meta2)
+    (cont_dir / "checkpoints" / "model-profile.jsonc").write_bytes((legacy_dir / "checkpoints" / "model-profile.jsonc").read_bytes())
+    run_attempt(arguments(
+        monkeypatch, cont_dir, "--total-batch-token-size", "32", "--num-iterations", "4", "--resume-latest",
+    ), "cont-32")
+    cont_model, cont_opt, _ = LatestCheckpoint(cont_dir / "checkpoints").load(torch.device("cpu"))
+
+    # Two-restart branch: resume legacy at 32 -> stop at 3 -> resume again at 32 -> finish at 4.
+    run_attempt(arguments(
+        monkeypatch, legacy_dir, "--total-batch-token-size", "32", "--num-iterations", "4",
+        "--stop-after-step", "3", "--resume-latest",
+    ), "resume-3")
+    _, opt3, _ = latest.load(torch.device("cpu"))
+    muon3 = [g for g in opt3["param_groups"] if g["kind"] == "muon"]
+    cont_muon = [g for g in cont_opt["param_groups"] if g["kind"] == "muon"]
+    assert muon3 and all("initial_weight_decay" in g for g in muon3)
+    for g3, gc in zip(muon3, cont_muon):
+        assert g3["initial_weight_decay"] == pytest.approx(gc["initial_weight_decay"])
+
+    run_attempt(arguments(
+        monkeypatch, legacy_dir, "--total-batch-token-size", "32", "--num-iterations", "4", "--resume-latest",
+    ), "resume-4")
+    final_model, final_opt, _ = latest.load(torch.device("cpu"))
+    assert_state_equal(final_model, cont_model)
+    assert_state_equal(final_opt, cont_opt)
+
+
 def test_resume_preserves_cumulative_counts_when_batch_and_cycles_change(training_environment, tmp_path, monkeypatch):
     from nanochat.rlm_latest import LatestCheckpoint
 

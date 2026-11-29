@@ -1,9 +1,9 @@
 # RLM SFT loss weighting: design discussion
 
-Recorded on November 16, 2026.
-Status: both loss-weighting methods and mixed-episode training are implemented, with a completed data investigation.
-The trainer requires an explicit choice through `--loss-weighting {microbatch,group-token}` and a required `--episode-mix`.
-No model-quality winner has been selected; equal-microbatch averaging remains the recommended first comparison baseline.
+Recorded on November 16, 2026; empirical follow-up added November 29, 2026.
+Status: all three loss-weighting methods (`global-token`, `group-token`, `microbatch`) and mixed-episode training are implemented, with a completed data investigation and two completed mixed-episode SFT runs (`pretrain-1023-c4` step `498` and `pretrain-c511-m128` step `483`).
+The trainer requires an explicit choice through `--loss-weighting {global-token,group-token,microbatch}` (with `global-token` as the recommended default) and a required `--episode-mix`.
+Both published mixed-episode runs used `--loss-weighting microbatch`; their measured training variance and benchmark regressions supersede the November 16 baseline recommendation, so `microbatch` is no longer recommended for mixed-episode SFT (see the [November 29 empirical follow-up](#empirical-follow-up-november-29-2026-mixed-episode-runs-and-revised-recommendation)).
 
 ## Question and current position
 
@@ -21,8 +21,9 @@ The investigation subsequently showed a substantial tradeoff: for the measured p
 Short filler conversations and long multi-turn chats account for most supervised targets in the longer episode groups.
 Unusually long individual answers are not the main explanation.
 
-The revised recommendation is to retain equal-microbatch averaging as the comparison baseline and evaluate the proposed normalization before choosing a replacement.
-Neither objective has been shown to produce better model quality in this comparison.
+As of November 16, the initial recommendation was to retain equal-microbatch averaging as the comparison baseline and evaluate the proposed normalization before choosing a replacement, since neither objective had yet been shown to produce better model quality.
+
+In the [November 29 empirical follow-up](#empirical-follow-up-november-29-2026-mixed-episode-runs-and-revised-recommendation), measured training logs and `ChatCORE` evaluations of the first two mixed-episode SFT runs (both run with `--loss-weighting microbatch`) show that sparse-microbatch target skew (`94`–`426` vs. `20,090` targets) produces up to `213.7×` per-token gradient amplification through 24 cycles, higher late-training variance, and regressions in ordinary chat, `ARC-Challenge`, and `GSM8K` formatting despite improving delayed-answer cycle-13 validation loss (`-0.312` nats). The revised recommendation is therefore to move away from `--loss-weighting microbatch`: in the short term, stabilize SFT optimization and switch to `--loss-weighting group-token` with gentler long-group weights (e.g., `4:0.94,12:0.03,24:0.03`) compared against global token-mean weighting; in the longer term, use pure global token-mean loss ($L_{\mathrm{global}} = \sum_j S_j / \sum_j N_j$) and control delayed-answer emphasis through dataset repetition.
 
 ## Terms and example mix
 
@@ -171,7 +172,7 @@ Under the microbatch method, the additional short microbatches increase that gro
 | Main concern here | Emphasis depends on batching and packing | Fillers and multi-turn chats share the long-group allocation | Sparse delayed answers have little influence relative to the large short-conversation target pool |
 
 The global alternative is $L_{\mathrm{global}}=\sum_j S_j/\sum_j N_j$, the same form as the recurrent trainer's `token_loss` and validation metric.
-It was considered as a baseline but is not a separate training selector.
+Originally considered only as a baseline, it is now implemented as `--loss-weighting global-token` (the recommended default selector).
 Equal weighting per conversation, per answer, or specifically for delayed answers would define other objectives; those were not specified or evaluated in this discussion.
 
 ## Investigation on the actual SFT mixture
@@ -333,9 +334,9 @@ These metrics support the comparison; implementing both objectives does not reso
 
 ## Implemented integration
 
-[`scripts/rlm_sft.py`](../../scripts/rlm_sft.py) uses the mixed-episode loader in one process, with required `--episode-mix` and `--loss-weighting {microbatch,group-token}` options.
-There is no default objective.
-`--group-loss-weights` is required for `group-token` and rejected for `microbatch`.
+[`scripts/rlm_sft.py`](../../scripts/rlm_sft.py) uses the mixed-episode loader in one process, with required `--episode-mix` and `--loss-weighting {global-token,group-token,microbatch}` options.
+`--loss-weighting` remains required on the CLI (no implicit default), with `global-token` listed first as the recommended default.
+`--group-loss-weights` is required for `group-token` and rejected for both `global-token` and `microbatch`.
 Its cycle keys must be unique positive integers and match every cycle count in the mix exactly; weights must be finite, nonnegative, and sum to one.
 The old `--cycles` and `--device-batch-size` options are removed; a one-entry mix such as `4x8:32` gives fixed-length episodes.
 
@@ -355,9 +356,91 @@ The first memory handoff can have a different tensor stride from later handoffs,
 Checkpoint `memory_contract.gradient_horizons` lists all selected cycle counts in place of the old scalar horizon.
 See [recurrent SFT settings](../RLM_TRAINING_SETTINGS.md#recurrent-sft) for command examples and [the long-conversation plan](RLM_LONG_DOCUMENTS.md#plan) for the remaining long-answer evaluation work.
 
+## Empirical follow-up (November 29, 2026): mixed-episode runs and revised recommendation
+
+### Actual objective used and measured per-token amplification
+
+Both mixed-episode SFT checkpoints published after the November 16 analysis ran with `--loss-weighting microbatch` (`group_loss_weights: null`):
+
+- **`pretrain-1023-c4`** (`1023` text / `512` memory, `498` updates): `--episode-mix 4x8:29,12x2:2,24x1:2`, `--loss-weighting microbatch`.
+- **`pretrain-c511-m128`** (`511` text / `128` memory, `483` updates): `--episode-mix 4x16:29,12x4:2,24x2:2`, `--loss-weighting microbatch`.
+
+For comparison, the earlier **Old RLM `1023/512`** run (step `504`, pre-`--loss-weighting`, fixed `4x8:32`) also averaged microbatch means `(loss / 32)`, but over homogeneous 4-cycle microbatches (~`18K`–`20K` supervised targets each).
+
+Under `--loss-weighting microbatch`, each supervised prediction in microbatch $j$ receives coefficient $1 / (A \cdot N_j)$. Across the `498`-update `4x8:29,12x2:2,24x1:2` replay (`packed.json`) and the actual `pretrain-1023-c4` updates log (`4c` mean update targets `582,614`; `24c` per-update targets `min = 486`, `p10 = 1,349`, `median = 5,936`, `mean = 6,513`; `24x1` per-microbatch targets `min = 94`, `p10 = 426`, `median = 2,067`, `mean = 3,256`), target-count skew produces large per-token gradient-weight spikes relative to an average 4-cycle token:
+
+| Weighting rule | `24c / 4c` token weight (median) | `24c / 4c` token weight (p10) | Worst-case `24c / 4c` token weight | Delayed-answer coeff (12c + 24c) |
+| --- | ---: | ---: | ---: | ---: |
+| `--loss-weighting microbatch` (`A = 33`) | `9.7×` | `47.2×` | **`213.7×`** (`94`-target `24x1`; `12x2` min `99` gives `202.9×`) | `2.787%` |
+| `--loss-weighting group-token` (`4:0.88,12:0.06,24:0.06`) | `6.7×` | `29.4×` | **`81.7×`** (update with `486` total `24c` targets) | `1.980%` |
+| `--loss-weighting group-token` (`4:0.94,12:0.03,24:0.03`) | `3.1×` | `13.8×` | **`38.3×`** (update with `486` total `24c` targets) | `0.990%` |
+| Global token mean ($\sum_j S_j / \sum_j N_j$) | **`1.0×`** | **`1.0×`** | **`1.0×`** (`4c/12c/24c` pooled target shares: `97.58% / 1.33% / 1.09%`) | `0.218%` |
+
+The amplification from `--loss-weighting microbatch` is directly visible in `pretrain-1023-c4/sft/updates.jsonl` throughout training, including late in LR warmdown, whenever both `24x1` microbatches in an update are sparse:
+
+- Update `221`: optimized `loss = 1.1342` vs. global `token_loss = 1.0312` (`+0.1031` gap; Group `24c = 2.399` across `810` targets).
+- Update `400`: `loss = 1.0391` vs. `token_loss = 0.9666` (`24c = 1.830` across `824` targets).
+- Update `407`: `loss = 1.0403` vs. `token_loss = 0.9513` (`24c = 2.037` across `842` targets).
+- Update `491` (seven updates before training ended): `loss = 1.0147` vs. `token_loss = 0.9257` (`+0.0889` gap; `24c = 1.590` across `1,682` targets).
+- Over the final 50 updates, the standard deviation of `loss` nearly doubled relative to Old fixed-4c SFT (`0.0273` vs. `0.0156`).
+
+In `pretrain-c511-m128/sft/updates.jsonl`, sparse `24c` gradients compounded with several other SFT instabilities: Update `1` hit five `17.2`–`18.2` nat cycles in Group `24c` weighted `1/33` under `microbatch`, and on Update `2` the overall loss jumped from `1.609` to `5.147` strictly on recurrent cycles $c \geq 2$ (`g4: [1.645, 6.529, 5.981, 6.750]`) while Cycle `1` remained flat (`1.626` to `1.645`). That failure interacted with warm-started AdamW (`load_optimizer=1`, `warmup_ratio=0.0`, `init_lr_frac=0.8`, `batch_scale=sqrt(2)`), aggressive `x0_lambdas`/`smear_params` learning rates, the `4 -> 24` cycle unroll jump through `128` memory tokens, and a max-length queue selection bug in `sft_mixed_episode_loader.build_row`; see [the training audit and SFT analysis](RLM_TRAINING_AUDIT_AND_SFT_ANALYSIS.md) for the full causal trace.
+
+### Evaluation evidence: delayed-answer gains vs. ordinary-chat and format regressions
+
+Comparing **Old RLM `1023/512`** (step `504`, fixed `4x8:32`) against **New `pretrain-1023-c4`** (step `498`, mixed `4x8:29,12x2:2,24x1:2`, `--loss-weighting microbatch`) isolates a clear tradeoff between delayed-answer memory retention and ordinary short-episode behavior:
+
+- **Identical 33-batch mixed SFT validation (`4x8:29,12x2:2,24x1:2`)**: Old scored `0.8814` overall (`4c = 0.8756`, `12c = 1.0395`, `24c = 0.9066`, cycle `13 = 1.615`), whereas New scored `0.9315` overall (`4c = 0.9263`, `12c = 1.0784`, `24c = 0.9447`, **cycle `13 = 1.303`**). Mixed-episode training thus cut delayed-answer cycle-13 loss by **`-0.312` nats**, yet regressed by **`+0.050` nats** across ordinary 4-cycle turns.
+- **Per-source 4-cycle validation**: New regressed on `SmolTalk_test` (`0.9258` vs. `0.8759`, `+0.050` nats worse), while **improving** teacher-forced loss on `MMLU_test` (`0.6910` vs. `0.7212`, `-0.030` nats better) and `GSM8K_test` (`0.8001` vs. `0.9105`, `-0.110` nats better).
+- **Full 5-task `ChatCORE`**:
+
+| Task | Old RLM `1023/512` (`step 504`) | New `pretrain-1023-c4` (`step 498`) | New − Old |
+| --- | ---: | ---: | ---: |
+| `ARC-Easy` (`2,376`) | `59.05%` (`1,403`) | `58.46%` (`1,389`) | `-0.59 pp` |
+| `ARC-Challenge` (`1,172`) | `47.87%` (`561`) | `42.83%` (`502`) | `-5.03 pp` |
+| `MMLU` (`14,042`) | `35.59%` (`4,997`) | `36.48%` (`5,122`) | `+0.89 pp` |
+| `GSM8K` (`1,319`) | `12.05%` (`159`) | `6.75%` (`89`) | `-5.31 pp` |
+| `HumanEval` (`164`) | `9.76%` (`16`) | `10.98%` (`18`) | `+1.22 pp` |
+| **`ChatCORE` (centered)** | **`0.2236`** | **`0.2028`** | **`-0.0208`** |
+
+On `HumanEval`, New improved AST validity (`144/164` vs. `134/164`, reducing `SyntaxError`s from `30` to `20`). On `GSM8K`, however, New fell from `12.05%` to `6.75%` despite its `-0.110`-nat advantage on teacher-forced `GSM8K_test`. Two structural facts in the `RLM_SFT_LOSS_WEIGHTING` mixture explain this divergence:
+
+| Source class in SFT mixture | Median assistant tokens / turn | Share of global targets | Coefficient under `microbatch` |
+| --- | ---: | ---: | ---: |
+| `SmolTalk` short (`<=4c`) | `289` | `97.90%` | `94.41%` |
+| `SmolTalk` all classes combined | `183`–`366` | `98.78%` | `98.69%` |
+| `GSM8K` (`×4`) | `92` | `1.02%` | `1.10%` |
+| `MMLU` (`×3`) | `2` | `0.20%` | `0.21%` |
+
+`SmolTalk` has roughly `3×` longer assistant turns than `GSM8K` and `~145×` longer responses than `MMLU`, supplies `98.78%` of all supervised targets, and also contains math word problems written in conversational prose without `<|python_start|>` or `####`. Under teacher-forced validation (`GSM8K_test`), the ground-truth prefix immediately locks the model into `GSM8K` style, where New predicts better than Old. Under greedy free-form generation (measured on `N = 300` `GSM8K` test items at `seed=42`), the first few generated tokens select between `GSM8K` calculator format and `SmolTalk` essay prose:
+- New drifted into `SmolTalk`-style prose openers `31.3%` of the time vs. `10.0%` for Old, omitted `<|python_start|>` on `39.3%` (`118/300`) vs. `18.3%` (`55/300`), and omitted `####` on `32.3%` vs. `7.3%`.
+- Conditioned on invoking `<|python_start|>`, New outperformed Old (`20/182 = 10.99%` vs. `25/245 = 10.20%`); when New omitted the calculator, accuracy collapsed to `1/118 = 0.85%`.
+
+Similarly, on `ARC-Challenge` (`N = 1,172`, all evaluated within Cycle `1`), New's choice distributions flattened (`mean_p_pred = 0.5995` vs. `0.6673`, `mean_ent = 0.9503` vs. `0.8238`), ranking the gold choice second on `131` of `203` Old-only misses.
+
+Noisy sparse-microbatch gradients persisting through warmdown (`+0.089` spike at update `491/498`, `1.75×` late-run loss std) alongside shifting `12.12%` of total update weight out of `4x8` batches plausibly destabilize low-target-share mode selection (`GSM8K` at `1.02%`, `MMLU` at `0.20%`) and hurt ordinary `SmolTalk` convergence (`+0.050` nats). Caveat: the pre-SFT base checkpoints have not yet been evaluated on `ARC-Challenge`, so pretraining differences (`pretrain-2` vs. `pretrain-1023-c4`) could also contribute to `ARC-Challenge`, whereas the `GSM8K` teacher-forced improvement (`-0.110` nats) paired with generative format drift (`-5.31 pp`) points primarily to SFT.
+
+### Rationale and revised recommendation
+
+The empirical evidence resolves the structural tradeoff noted earlier in the November 16 investigation:
+
+- **`--loss-weighting microbatch`** raises delayed-answer weight (`2.79%` vs. `1.98%`) only as a byproduct of `47×`–`214×` per-token gradient amplification on sparse microbatches backpropagated through 24 unclipped cycles. That variance destabilizes `c511-m128` immediately and leaves `1023-c4` noisier on ordinary chat and format switching.
+- **`--loss-weighting group-token`** eliminates within-group sparsity amplification, **but** because `51%`–`74%` of supervised targets in `12c`/`24c` episodes remain short fillers (and `17%`–`39%` are long multi-turn chats), giving `6%` each to `12c` and `24c` mostly pays those fillers and still leaves up to `81.7×` amplification when both `24x1` microbatches in an update are sparse.
+- **Global token mean** ($L_{\mathrm{global}} = \sum_j S_j / \sum_j N_j$) has exact `1.0×` per-token weighting and zero amplification noise, at the cost of leaving delayed answers at their natural mixture share (`0.218%`).
+
+Revised recommendation:
+
+1. **Immediate next ablation (on the existing dataset mixture)**:
+   - Stop using `--loss-weighting microbatch` for mixed-episode SFT.
+   - First eliminate the orthogonal SFT stability confounders that carry no weighting tradeoff: fix `sft_mixed_episode_loader.build_row` to pop long buckets FIFO instead of selecting max-length items, enable LR warmup (e.g., `--warmup-ratio 0.05`), remove `batch_scale = sqrt(2)` in SFT to match `scripts/chat_sft.py`, add gradient-norm clipping, and test `--load-optimizer 0` (or reset moments for unseen SFT special tokens and `summary_embedding`/`eom_embedding`).
+   - Switch to `--loss-weighting group-token` and compare a gentler long-group allocation (such as `4:0.94,12:0.03,24:0.03`, keeping `94%` of weight on `4c`, capping worst-case `24c/4c` token ratio at `38.3×` and median at `3.1×`, and giving delayed answers `0.990%`) against an empirical global-token-mean baseline (`4:0.976,12:0.013,24:0.011`). Evaluate both `ChatCORE` and held-out long-conversation intact-vs.-shuffled memory ablations to verify whether the cycle-13 retention gain (`-0.312` nats) survives without `microbatch` spikes.
+2. **Cleaner long-term solution (decouple emphasis from loss scaling)**:
+   - Use **pure global token-mean loss** ($L_{\mathrm{global}} = \sum_j S_j / \sum_j N_j$, uniform `1.0×` weight per supervised prediction across every update) and control delayed-answer emphasis via **dataset repetition** (e.g., repeating the `3,540` fully-fitting delayed-answer conversations `4×`–`8×` in `TaskMixture`, or adding dedicated long-context QA data) paired with an episode mix whose `12c`/`24c` throughput drains the repeated queue without starvation.
+   - This mirrors NanoChat's existing strategy for balancing task shares without gradient spikes: [`scripts/chat_sft.py`](../../scripts/chat_sft.py#L175-L180) and [`scripts/rlm_sft.py`](../../scripts/rlm_sft.py#L149-L153) upweight `MMLU` (`3×`) and `GSM8K` (`4×`) by repeating those datasets inside `TaskMixture` rather than inflating per-microbatch loss multipliers. (`scripts/chat_sft.py` still divides each microbatch mean by `grad_accum_steps`, which remains close to uniform per-token weighting only because all rows share the same `2,048`-token homogeneous stream—an assumption broken by mixed-cycle RLM episodes.)
+
 ## Evidence and local artifacts
 
-The measurement records source revision `e2278df6b42e0dde8998ff276ddb9c1267d9f1bc` and tokenizer SHA-256 `387cfc082b0bee45467774fd6f1310a922ad170886a58ccddcb468f275e06a6c`.
+The November 16 measurement records source revision `e2278df6b42e0dde8998ff276ddb9c1267d9f1bc` and tokenizer SHA-256 `387cfc082b0bee45467774fd6f1310a922ad170886a58ccddcb468f275e06a6c`.
 The figure and the tables above preserve the findings in the documentation.
 The underlying analysis artifacts remain local and ignored under `training_run/sft-answer-analysis-20261116/`; a fresh checkout does not include them.
 
@@ -373,3 +456,9 @@ The underlying analysis artifacts remain local and ignored under `training_run/s
 The local analysis script uses the existing dataset cache and published tokenizer paths from that workspace; it is a research artifact rather than a supported project CLI.
 Its results describe this dataset snapshot, ordering, tokenizer, mix, and stopping rule.
 Different data, packing, or stopping policies require another measurement.
+
+### November 29 empirical follow-up sources
+
+- Run configurations, summaries, per-update logs, and evaluations (local under `training_run/nanochat-rlm/`): `sft/{run.json,result.json}` (`Old RLM 1023/512` step `504`), `pretrain-1023-c4/sft/{run.json,result.json,updates.jsonl}` and `pretrain-1023-c4/chat_eval/`, and `pretrain-c511-m128/sft/{run.json,result.json,updates.jsonl}` and `pretrain-c511-m128/chat_eval/`.
+- Detailed audit, warm-started AdamW derivation, `pretrain-c511-m128` Update-2 failure trace, and loader bug details: [`RLM_TRAINING_AUDIT_AND_SFT_ANALYSIS.md`](RLM_TRAINING_AUDIT_AND_SFT_ANALYSIS.md).
+- Published 4-model benchmark comparison and diagnostic summary: [GitHub Issue #1 comment](https://github.com/ifsheldon/nanochat/issues/1#issuecomment-7254562247).

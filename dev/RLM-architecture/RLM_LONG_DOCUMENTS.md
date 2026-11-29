@@ -4,7 +4,7 @@ Recorded on November 14, 2026.
 This document records how the pretraining and SFT data loaders treat documents and conversations longer than one episode, the measurements behind that, and the decisions for the next runs.
 The pretraining decision is implemented.
 For SFT the mixed-episode data loader is implemented, measured, and integrated into the recurrent trainer.
-The trainer requires `--episode-mix` and an explicit `--loss-weighting` choice between `microbatch` and `group-token`.
+The trainer requires `--episode-mix` and an explicit `--loss-weighting` choice among `global-token` (recommended default), `group-token`, and `microbatch`.
 The [SFT loss-weighting design discussion](RLM_SFT_LOSS_WEIGHTING.md) records the November 16 follow-up on answer lengths, packed supervision, and the two implemented objectives; their model-quality comparison remains unresolved.
 The findings do not change the model already trained, [`rlm-exps/nanochat-rlm`](https://huggingface.co/rlm-exps/nanochat-rlm); they matter for the next pretraining and SFT runs.
 
@@ -216,7 +216,7 @@ The trainer reads the cycle count of a microbatch from its width, and `episode_m
 The old `--cycles` and `--device-batch-size` options are replaced by the mix; `--episode-mix 4x8:32` selects fixed-length episodes.
 With a single entry the loader gives fixed-length episodes whose over-long conversations are truncated or skipped on arrival, so its buffer does not fill.
 `sft_data_loader_bos_bestfit` retains `crop_long_conversations=False` by default so replays reproduce the earlier run, while `crop_long_conversations=True` truncates over-long conversations on arrival; `scripts/chat_sft.py` requires `--crop-long-conversations` or `--no-crop-long-conversations` explicitly.
-The trainer also requires `--loss-weighting {microbatch,group-token}`, with explicit `--group-loss-weights` required only for `group-token`.
+The trainer also requires `--loss-weighting {global-token,group-token,microbatch}` (`global-token` recommended default), with explicit `--group-loss-weights` required only for `group-token` and rejected for `global-token` and `microbatch`.
 It stages a complete mix on CPU, counts assistant text and eligible EOM targets, then transfers and backpropagates one microbatch at a time.
 See [recurrent SFT settings](../RLM_TRAINING_SETTINGS.md#recurrent-sft) for the selectors, exact budget, evaluation counts, metrics, and examples.
 
@@ -281,7 +281,7 @@ Done:
 - Pretraining: crop over-long documents on arrival in the best-fit packer, as the packer's default.
 - SFT loader: episode lengths chosen by the required `episode_mix`, each conversation assigned to the shortest length it fits, long episodes filled with shorter conversations, and lengths mixed inside every optimizer update.
 - SFT trainer: consume one complete mix per update through required `--episode-mix`, derive cycle counts from batch widths, and require the mix to match the text-position budget.
-- SFT objectives: require `--loss-weighting {microbatch,group-token}`, implement both reductions, and record the optimized loss, global token mean, and cycle-group metrics separately.
+- SFT objectives: require `--loss-weighting {global-token,group-token,microbatch}`, implement all three reductions, and record the optimized loss, global token mean, and cycle-group metrics separately.
 - Compilation: raise the recompile limit for the mixed shapes in training and validation.
 
 Remaining:

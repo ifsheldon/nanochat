@@ -163,14 +163,16 @@ def configured_loss(mode, weights=None, cycles=(2, 3)):
     return SFTLossConfig.parse(mode, weights, cycles)
 
 
-@pytest.mark.parametrize('mode', ['microbatch', 'group-token'])
+@pytest.mark.parametrize('mode', ['global-token', 'group-token', 'microbatch'])
 def test_mixed_update_gradient_and_metrics_match_the_selected_objective(mode):
     actual = small_model()
     reference = copy.deepcopy(actual)
     batches = mixed_batches()
     sums = manual_target_sums(reference, batches)
     expected_token_loss = sum(sums) / 31
-    if mode == 'microbatch':
+    if mode == 'global-token':
+        objective = expected_token_loss
+    elif mode == 'microbatch':
         objective = (sums[0] / 7 + sums[1] / 18 + sums[2] / 6) / 3
     else:
         objective = 0.4 * (sums[0] + sums[1]) / 25 + 0.6 * sums[2] / 6
@@ -190,6 +192,8 @@ def test_mixed_update_gradient_and_metrics_match_the_selected_objective(mode):
     assert metrics['completed_updates'] == 10
     assert metrics['loss'] == pytest.approx(objective.item(), abs=1e-6)
     assert metrics['token_loss'] == pytest.approx(expected_token_loss.item(), abs=1e-6)
+    if mode == 'global-token':
+        assert metrics['loss'] == pytest.approx(metrics['token_loss'], abs=1e-6)
     assert metrics['supervised_targets'] == 31
     assert metrics['episode_groups']['2']['supervised_targets'] == 25
     assert metrics['episode_groups']['3']['supervised_targets'] == 6
@@ -199,8 +203,8 @@ def test_mixed_update_gradient_and_metrics_match_the_selected_objective(mode):
     assert all(parameter.grad is None for parameter in actual.parameters())
 
 
-@pytest.mark.parametrize('mode,unchanged', [('microbatch', False), ('group-token', True)])
-def test_repartitioning_microbatches_preserves_only_the_group_normalized_objective(mode, unchanged):
+@pytest.mark.parametrize('mode,unchanged', [('microbatch', False), ('group-token', True), ('global-token', True)])
+def test_repartitioning_microbatches_preserves_token_normalized_objectives(mode, unchanged):
     whole = small_model()
     split = copy.deepcopy(whole)
     batches = mixed_batches()

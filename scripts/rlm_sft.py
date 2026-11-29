@@ -31,7 +31,7 @@ def parse_args(argv=None):
     parser.add_argument("--device-type", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--episode-mix", required=True, help="CYCLESxBATCH:MICROBATCHES entries for one optimizer update")
     parser.add_argument("--loss-weighting", choices=tuple(mode.value for mode in LossWeighting), required=True,
-                        help="average microbatch losses or weight each cycle group's supervised-target mean")
+                        help="loss reduction across microbatches: global-token (recommended default), group-token, or microbatch")
     parser.add_argument("--group-loss-weights", help="CYCLES:WEIGHT entries, required only for group-token; weights must sum to one")
     parser.add_argument("--total-batch-size", type=int, default=None,
                         help="text positions per optimizer update, equal to one episode-mix pattern (default: inherit from pretraining)")

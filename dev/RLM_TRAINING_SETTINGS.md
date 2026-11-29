@@ -248,8 +248,8 @@ Run `uv run --no-sync python -m scripts.rlm_sft --help` for all options.
 | Option | Default | Meaning and constraints |
 | --- | --- | --- |
 | `--episode-mix CYCLESxBATCH:MICROBATCHES,...` | Required | Shapes in one complete optimizer update; each entry specifies cycles per episode, episodes per microbatch, and microbatch count |
-| `--loss-weighting {microbatch,group-token}` | Required | Equal microbatch mean losses, or explicit weights applied to each cycle group's supervised-target mean |
-| `--group-loss-weights CYCLES:WEIGHT,...` | Required only for `group-token` | Unique positive cycle keys must exactly match the episode mix; weights must be finite, nonnegative, and sum to one; forbidden with `microbatch` |
+| `--loss-weighting {global-token,group-token,microbatch}` | Required | Global supervised-target mean (`global-token`, recommended default), explicit weights applied to each cycle group's supervised-target mean (`group-token`), or equal microbatch mean losses (`microbatch`) |
+| `--group-loss-weights CYCLES:WEIGHT,...` | Required only for `group-token` | Unique positive cycle keys must exactly match the episode mix; weights must be finite, nonnegative, and sum to one; forbidden with `global-token` and `microbatch` |
 | `--total-batch-size T` | Inherit from pretraining | Text positions per optimizer update; must equal `sum(cycles * batch_size * microbatches) * text_length` for exactly one complete mix |
 | `--eval-batches N` | `16` | Microbatches per held-out evaluation, not optimizer updates; validation always reports a global supervised-target mean |
 | `--checkpoint-dir PATH` | `<run>/train/checkpoints` | Source pretraining checkpoint directory; `--step` selects a step, otherwise the latest complete checkpoint is loaded |
@@ -264,9 +264,10 @@ They accumulate 32 and 33 microbatches respectively.
 The budget counts input text positions, including ignored user and padding positions, rather than the number of supervised targets.
 Loss denominators count assistant text targets and eligible EOM readouts that predict assistant tokens.
 
-`microbatch` optimizes the average of the microbatch mean losses.
+`global-token` optimizes the global supervised-target mean across the entire update, matching `token_loss` and validation.
 `group-token` pools supervised losses and target counts within each cycle group, then sums those group means using the supplied weights.
-The [loss-weighting investigation](RLM-architecture/RLM_SFT_LOSS_WEIGHTING.md) recommends equal-microbatch averaging as the first comparison baseline; neither objective has demonstrated better model quality.
+`microbatch` optimizes the average of the microbatch mean losses.
+The [loss-weighting investigation](RLM-architecture/RLM_SFT_LOSS_WEIGHTING.md#empirical-follow-up-november-29-2026-mixed-episode-runs-and-revised-recommendation) recommends `global-token` as the default choice (still required explicitly on the CLI), and recommends against `microbatch` for mixed-episode SFT due to sparse-microbatch gradient amplification.
 The example group weights below are an explicit experimental choice, not a default or validated optimum.
 
 These examples assume a source checkpoint with `text_length = 1023`; replace `<name>` with its run name and choose fresh output directories:
@@ -274,16 +275,16 @@ These examples assume a source checkpoint with `text_length = 1023`; replace `<n
 ```bash
 NANOCHAT_RUN_NAME='<name>' uv run --no-sync python -m scripts.rlm_sft \
     --checkpoint-dir 'training_run/<name>/train/checkpoints' \
-    --output-dir 'training_run/<name>/sft-microbatch' \
+    --output-dir 'training_run/<name>/sft-global-token' \
     --episode-mix 4x8:29,12x2:2,24x1:2 \
-    --loss-weighting microbatch \
+    --loss-weighting global-token \
     --total-batch-size 1047552 --eval-batches 33
 
 NANOCHAT_RUN_NAME='<name>' uv run --no-sync python -m scripts.rlm_sft \
     --checkpoint-dir 'training_run/<name>/train/checkpoints' \
     --output-dir 'training_run/<name>/sft-group-token' \
     --episode-mix 4x8:29,12x2:2,24x1:2 \
-    --loss-weighting group-token --group-loss-weights 4:0.88,12:0.06,24:0.06 \
+    --loss-weighting group-token --group-loss-weights 4:0.94,12:0.03,24:0.03 \
     --total-batch-size 1047552 --eval-batches 33
 ```
 

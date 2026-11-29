@@ -96,6 +96,7 @@ def sft_update(model, forward_cycle, optimizer, loader, step, *, episode_mix, lo
         group_targets[cycles] += count
         batches.append((inputs, targets, cycles, count))
 
+    total_targets = sum(group_targets.values())
     optimizer.zero_grad(set_to_none=True)
     cycle_sums = {c: torch.zeros(c, device=device) for c in group_targets}
     cycle_counts = {c: torch.zeros(c, dtype=torch.int64, device=device) for c in group_targets}
@@ -105,7 +106,9 @@ def sft_update(model, forward_cycle, optimizer, loader, step, *, episode_mix, lo
         targets = cpu_targets.to(device=device)
         loss, sums, counts = sft_episode_loss(forward_cycle, inputs, targets, text_length, cycles)
         require_finite_loss(loss, step)
-        if loss_config.mode is LossWeighting.MICROBATCH:
+        if loss_config.mode is LossWeighting.GLOBAL_TOKEN:
+            scale = count / total_targets
+        elif loss_config.mode is LossWeighting.MICROBATCH:
             scale = 1.0 / accumulation
         else:
             scale = loss_config.group_weights[cycles] * count / group_targets[cycles]

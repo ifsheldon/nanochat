@@ -22,8 +22,21 @@ def test_both_selectors_are_required(provided, missing, capsys):
     assert missing in capsys.readouterr().err
 
 
+def test_loss_weighting_enum_order_and_help_highlight_recommended_default(capsys):
+    from nanochat.sft_training import LossWeighting
+
+    assert tuple(m.value for m in LossWeighting) == ("global-token", "group-token", "microbatch")
+    with pytest.raises(SystemExit) as exc:
+        rlm_sft.parse_args(["--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "global-token,group-token,microbatch" in help_text
+    assert "recommended default" in help_text
+
+
 @pytest.mark.parametrize("extra", [
     ["--loss-weighting", "group-token"],
+    ["--loss-weighting", "global-token", "--group-loss-weights", "1:0.1,2:0.2,3:0.7"],
     ["--loss-weighting", "microbatch", "--group-loss-weights", "1:0.1,2:0.2,3:0.7"],
     ["--loss-weighting", "group-token", "--group-loss-weights", "1:0.1,2:0.9"],
     ["--loss-weighting", "group-token", "--group-loss-weights", "1:0.1,2:0.2,4:0.7"],
@@ -116,7 +129,7 @@ def local_pretraining(monkeypatch):
         yield model, tokenizer, metadata
 
 
-def local_args(tmp_path, mode="microbatch", *extra):
+def local_args(tmp_path, mode="global-token", *extra):
     weights = ["--group-loss-weights", "1:0.1,2:0.2,3:0.7"] if mode == "group-token" else []
     args = rlm_sft.parse_args([
         "--checkpoint-dir", str(tmp_path / "source"), "--step", "7",
@@ -141,7 +154,7 @@ def test_budget_must_equal_one_complete_pattern(local_pretraining, tmp_path, ove
     assert not (args.output_dir / "run.json").exists()
 
 
-@pytest.mark.parametrize("mode", ["microbatch", "group-token"])
+@pytest.mark.parametrize("mode", ["global-token", "group-token", "microbatch"])
 def test_one_update_logs_selected_objective_and_checkpoint_contract(local_pretraining, tmp_path, mode):
     from nanochat.rlm_sft import sft_episode_loss
     from nanochat.sft_dataloader import sft_mixed_episode_loader
@@ -159,11 +172,16 @@ def test_one_update_logs_selected_objective_and_checkpoint_contract(local_pretra
             losses.append(loss.item())
             targets.append(counts.sum().item())
     assert targets == [9, 16, 14]
-    expected_objective = sum(losses) / 3 if mode == "microbatch" else sum(
-        loss * weight for loss, weight in zip(losses, (0.1, 0.2, 0.7))
-    )
     expected_token_loss = sum(loss * count for loss, count in zip(losses, targets)) / 39
-    assert abs(expected_objective - expected_token_loss) > 1e-3
+    if mode == "global-token":
+        expected_objective = expected_token_loss
+        assert expected_objective == pytest.approx(expected_token_loss, abs=1e-6)
+    elif mode == "microbatch":
+        expected_objective = sum(losses) / 3
+        assert abs(expected_objective - expected_token_loss) > 1e-3
+    else:
+        expected_objective = sum(loss * weight for loss, weight in zip(losses, (0.1, 0.2, 0.7)))
+        assert abs(expected_objective - expected_token_loss) > 1e-3
     before = model.lm_head.weight.detach().clone()
 
     rlm_sft.run(args)

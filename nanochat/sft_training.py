@@ -8,8 +8,9 @@ from types import MappingProxyType
 
 
 class LossWeighting(str, Enum):
-    MICROBATCH = "microbatch"
+    GLOBAL_TOKEN = "global-token"
     GROUP_TOKEN = "group-token"
+    MICROBATCH = "microbatch"
 
 
 @dataclass(frozen=True)
@@ -22,7 +23,7 @@ class SFTLossConfig:
     def __post_init__(self):
         if not isinstance(self.mode, LossWeighting):
             raise TypeError("SFT loss mode must be a LossWeighting value")
-        if self.mode is LossWeighting.MICROBATCH:
+        if self.mode is not LossWeighting.GROUP_TOKEN:
             if self.group_weights is not None:
                 raise ValueError("--group-loss-weights is only valid with --loss-weighting group-token")
             return
@@ -42,7 +43,7 @@ class SFTLossConfig:
         mode = LossWeighting(mode)
         parsed = None
         if weights is not None:
-            if mode is LossWeighting.MICROBATCH:
+            if mode is not LossWeighting.GROUP_TOKEN:
                 raise ValueError("--group-loss-weights is only valid with --loss-weighting group-token")
             parsed = {}
             for entry in weights.split(","):

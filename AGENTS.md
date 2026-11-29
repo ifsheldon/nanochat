@@ -16,7 +16,7 @@ RLM reuses a GPT backbone across bounded text chunks and passes learned memory b
 | `nanochat/` | Core models, tokenizers, data loaders, optimizers, inference, training utilities, and checkpoint handling. |
 | `scripts/` | Python CLI entrypoints for training, evaluation, sampling, profiling, and hardware-specific orchestration; run with `python -m scripts.<name>`. |
 | `runs/` | Shell launchers for complete workflows, including `runh100_rlm.sh`, Spark pipelines, CPU demos, and scaling experiments. |
-| `model_profiles/` | Commented JSONC RLM architecture profiles and their schema/usage guide; `rlm-d24.jsonc` is a reference profile selected explicitly. |
+| `model_profiles/` | Commented JSONC RLM architecture profiles and their schema/usage guide; `rlm-d24-c1023-m512.jsonc` is a reference profile selected explicitly. |
 | `tasks/` | Task datasets and evaluation adapters, including ARC, GSM8K, HumanEval, MMLU, and SmolTalk. |
 | `tests/` | Pytest coverage for models, data loading, training, checkpoints, resource limits, and launchers. |
 | `dev/` | Documentation index and shared references; `spark-training/` and `h100-training/` hold training guides, implementation plans, and experiment records, while `RLM-architecture/` holds model design and architectural analysis. |

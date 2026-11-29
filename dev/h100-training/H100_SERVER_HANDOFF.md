@@ -49,7 +49,7 @@ Use the preparation, `choose_recipe`, `choose_attention`, `training_arguments`, 
 Keep the helper-generated environment, including tokenizer/data paths, GPU mask, dtype, attention backend, and memory reserves.
 Select a [JSONC model profile](../../model_profiles/README.md), preserve its original document in the scratch run, and pass the same `model_profile` path to `choose_recipe`, `choose_attention`, and `training_arguments`.
 Every trainer or launcher invocation requires `--model-profile PATH`, including resume; no profile is selected automatically.
-Use `model_profiles/rlm-d24.jsonc` for the full-size checks and a separate small profile for tiny-model tests; the former architecture CLI flags have been removed.
+Use `model_profiles/rlm-d24-c1023-m512.jsonc` for the full-size checks and a separate small profile for tiny-model tests; the former architecture CLI flags have been removed.
 Pass the same explicit `total_batch_token_size` to `choose_recipe`, `choose_attention`, and `training_arguments`; the generated direct-trainer commands must include `--total-batch-token-size` in every mode, including resume.
 For the reference 1023-text/512-memory profile, use 1,047,552 text targets; for the bundled 511-text/128-memory profile, use 1,046,528, which gives 512 four-cycle episodes and 1,048,576 predictions per update.
 

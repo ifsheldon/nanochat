@@ -17,7 +17,7 @@ The profile argument must be required, with no default for fresh runs or resume.
 - Name the extra-token field `eom_tokens`; require an integer exactly equal to `1`.
 - Require the seven architecture fields and derive head dimension and sequence capacity; obtain vocabulary size from the tokenizer.
 - Keep cycles, global batch, optimizer/schedule, GPU allocation, precision, compilation, activation checkpointing, initialization, and paths outside the profile.
-- Bundle `model_profiles/rlm-d24.jsonc` as a reference example; replace the RLM trainer's separate architecture flags with required `--model-profile PATH` on the trainer and H100 launcher, including resume.
+- Bundle `model_profiles/rlm-d24-c1023-m512.jsonc` as a reference example; replace the RLM trainer's separate architecture flags with required `--model-profile PATH` on the trainer and H100 launcher, including resume.
 - Save the original UTF-8 profile text as `checkpoints/model-profile.jsonc` before the first checkpoint publication, from the coordinator only; preserve an existing equivalent copy.
 - Require callers to select the checkpoint copy or a matching source profile explicitly on resume; the selected profile must agree with an existing saved profile so the saved document describes the checkpoint.
 - Keep one-, two-, and four-GPU execution and optimizer portability intact; calculate accumulation from the actual profile's text length.
@@ -32,7 +32,7 @@ The profile argument must be required, with no default for fresh runs or resume.
 
 ## Task 1: Profile document and reference example
 
-Files: `nanochat/model_profile.py`, `model_profiles/rlm-d24.jsonc`, `pyproject.toml`, `uv.lock`, and `tests/test_model_profile.py`.
+Files: `nanochat/model_profile.py`, `model_profiles/rlm-d24-c1023-m512.jsonc`, `pyproject.toml`, `uv.lock`, and `tests/test_model_profile.py`.
 
 - [x] Write failing tests for commented profiles, derived model dimensions, configurable KV heads, malformed schema, invalid EOM count, and exact-text copy/reuse.
 - [x] Add the parser dependency without replacing the active Torch environment; implement typed parsing and atomic document copying.

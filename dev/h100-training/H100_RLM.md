@@ -36,7 +36,7 @@ cd nanochat
 git lfs pull
 bash runs/runh100_rlm.sh \
     --num-gpus 1 \
-    --model-profile model_profiles/rlm-d24.jsonc \
+    --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
     --total-batch-token-size 1047552 \
     --assets assets/h100-seed \
     --run-name pretrain-1
@@ -48,12 +48,12 @@ Use `CUDA_VISIBLE_DEVICES` to choose their physical device indices or GPU UUIDs;
 
 ```bash
 CUDA_VISIBLE_DEVICES=2,3 bash runs/runh100_rlm.sh \
-    --num-gpus 2 --model-profile model_profiles/rlm-d24.jsonc \
+    --num-gpus 2 --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
     --total-batch-token-size 1047552 \
     --assets assets/h100-seed --run-name pretrain-2gpu
 
 CUDA_VISIBLE_DEVICES=0,1,2,3 bash runs/runh100_rlm.sh \
-    --num-gpus 4 --model-profile model_profiles/rlm-d24.jsonc \
+    --num-gpus 4 --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
     --total-batch-token-size 1047552 \
     --assets assets/h100-seed --run-name pretrain-4gpu
 ```
@@ -83,7 +83,7 @@ Explicit cache-directory environment settings remain honored.
 Use `bash runs/runh100_rlm.sh --help` for the available options.
 
 The model architecture comes from a seven-field [JSONC profile](../../model_profiles/README.md), selected explicitly with required `--model-profile PATH`.
-The bundled reference `model_profiles/rlm-d24.jsonc` specifies 24 layers, width 1536, 12 query and KV heads, 1023 text tokens, 512 memory tokens, and exactly one EOM token.
+The bundled reference `model_profiles/rlm-d24-c1023-m512.jsonc` specifies 24 layers, width 1536, 12 query and KV heads, 1023 text tokens, 512 memory tokens, and exactly one EOM token.
 The launcher preserves the original document as `OUTPUT/model-profile.jsonc` before probing and passes that same copy through capacity selection, attention selection, and training.
 The supplied initialization embedding requires width 1536 and its matching tokenizer; a different width requires a compatible asset bundle.
 The bundled profile with 511 text tokens and 128 memory slots uses the same backbone and can launch with a compatible 1,046,528-text-target budget:

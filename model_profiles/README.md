@@ -1,12 +1,12 @@
 # RLM model profiles
 
 RLM training, capacity probes, attention probes, and the H100 launcher require `--model-profile PATH` on every invocation, including resume.
-There is no default or automatic profile selection; [`rlm-d24.jsonc`](rlm-d24.jsonc) is a bundled reference example.
+There is no default or automatic profile selection; [`rlm-d24-c1023-m512.jsonc`](rlm-d24-c1023-m512.jsonc) is a bundled reference example.
 Profiles support `//` and `/* ... */` comments and trailing commas through the `json5` parser.
 
 | Profile | Text tokens per cycle | Memory slots | Maximum positions per cycle |
 | --- | ---: | ---: | ---: |
-| [`rlm-d24.jsonc`](rlm-d24.jsonc) | 1023 | 512 | 2048 |
+| [`rlm-d24-c1023-m512.jsonc`](rlm-d24-c1023-m512.jsonc) | 1023 | 512 | 2048 |
 | [`rlm-d24-c511-m128.jsonc`](rlm-d24-c511-m128.jsonc) | 511 | 128 | 768 |
 
 Both profiles use the same d24 backbone; set the training cycle count separately with `--cycles`.
@@ -37,12 +37,12 @@ Pass the reference profile to the trainer or H100 launcher, or copy it and edit 
 
 ```bash
 uv run --no-sync python -m scripts.rlm_train \
-    --model-profile model_profiles/rlm-d24.jsonc \
+    --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
     --total-batch-token-size 1047552 \
     --mode probe --device-batch-size 16
 
 bash runs/runh100_rlm.sh \
-    --num-gpus 2 --model-profile model_profiles/rlm-d24.jsonc \
+    --num-gpus 2 --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
     --total-batch-token-size 1047552 \
     --assets assets/h100-seed --run-name pretrain-2gpu
 ```

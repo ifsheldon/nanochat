@@ -19,7 +19,7 @@ The old run root alone no longer selects its dataset, and changing the defaults 
 ## Model and data contract
 
 Architecture must be selected with `--model-profile PATH` on every trainer invocation, including probes and resume; there is no default profile.
-The bundled [`model_profiles/rlm-d24.jsonc`](../../model_profiles/rlm-d24.jsonc) is a reference example selected explicitly in the commands below.
+The bundled [`model_profiles/rlm-d24-c1023-m512.jsonc`](../../model_profiles/rlm-d24-c1023-m512.jsonc) is a reference example selected explicitly in the commands below.
 The [profile guide](../../model_profiles/README.md) documents its seven fields, including `eom_tokens`, which must be the integer `1`.
 The reference model has 24 layers, width 1536, and 12 query and KV heads; the workflow uses full causal SDPA and BF16 compute with the existing mixed parameter precision.
 The separate RLM architecture CLI flags have been replaced by this profile; cycles and the remaining training/execution options stay on the CLI.
@@ -71,7 +71,7 @@ Run from the repository root using the locked uv environment.
 ```bash
 NANOCHAT_RUN_NAME=spark-rlm-probe-b16 NANOCHAT_TRAIN_SHARDS=170 \
 uv run --no-sync python -m scripts.rlm_train \
-    --model-profile model_profiles/rlm-d24.jsonc \
+    --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
     --total-batch-token-size 1047552 \
     --mode probe \
     --device-batch-size 16
@@ -139,7 +139,7 @@ For example, after choosing a feasible device batch:
 ```bash
 NANOCHAT_RUN_NAME=spark-rlm-learning-20 NANOCHAT_TRAIN_SHARDS=170 \
 uv run --no-sync python -m scripts.rlm_train \
-    --model-profile model_profiles/rlm-d24.jsonc \
+    --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
     --total-batch-token-size 1047552 \
     --mode train --num-iterations 20 --warmup-steps 2 \
     --device-batch-size 16 --activation-checkpointing --save-every 10
@@ -274,7 +274,7 @@ NANOCHAT_CUDA_MEMORY_LIMIT_GB=100 \
 NANOCHAT_MIN_SYSTEM_AVAILABLE_GB=12 \
 NANOCHAT_CHECKPOINT_RESERVE_GB=100 \
 uv run --no-sync python -m scripts.rlm_train \
-    --model-profile model_profiles/rlm-d24.jsonc \
+    --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
     --total-batch-token-size 1047552 \
     --mode train --num-iterations 5574 --cycles 4 \
     --device-batch-size 32 --activation-checkpointing \
@@ -323,7 +323,7 @@ NANOCHAT_CHECKPOINT_RESERVE_GB=100 \
 PYTORCH_ALLOC_CONF=expandable_segments:True \
 PYTHONUNBUFFERED=1 CUDA_VISIBLE_DEVICES=0 \
 uv run --no-sync python -m scripts.rlm_train \
-    --model-profile model_profiles/rlm-d24.jsonc \
+    --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
     --total-batch-token-size 1047552 \
     --mode train --num-iterations 5574 --cycles 4 \
     --device-batch-size 32 --activation-checkpointing \
@@ -372,7 +372,7 @@ NANOCHAT_CUDA_MEMORY_LIMIT_GB=100 \
 NANOCHAT_MIN_SYSTEM_AVAILABLE_GB=12 \
 NANOCHAT_CHECKPOINT_RESERVE_GB=100 \
 uv run --no-sync python -m scripts.rlm_train \
-    --model-profile model_profiles/rlm-d24.jsonc \
+    --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
     --total-batch-token-size 1047552 \
     --mode train --num-iterations 5574 --cycles 4 \
     --device-batch-size 32 --activation-checkpointing \
@@ -719,7 +719,7 @@ NANOCHAT_BASE_DIR="$HOME/.cache/nanochat/spark-d24" \
 NANOCHAT_CUDA_MEMORY_LIMIT_GB=100 \
 NANOCHAT_MIN_SYSTEM_AVAILABLE_GB=12 \
 uv run --no-sync python -m scripts.rlm_train \
-    --model-profile model_profiles/rlm-d24.jsonc \
+    --model-profile model_profiles/rlm-d24-c1023-m512.jsonc \
     --total-batch-token-size 1047552 \
     --mode probe --num-iterations 2 --cycles 4 \
     --device-batch-size 32 --activation-checkpointing \

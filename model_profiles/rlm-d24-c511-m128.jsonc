@@ -1,5 +1,5 @@
 {
-  // Same d24 backbone as rlm-d24.jsonc.
+  // Same d24 backbone as rlm-d24-c1023-m512.jsonc.
   "n_layer": 24,
   "n_embd": 1536,
   "n_head": 12,

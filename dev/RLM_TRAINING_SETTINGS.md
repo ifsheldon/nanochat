@@ -76,7 +76,7 @@ Internal-position counts describe model input work; they are neither extra corpu
 These examples use d24, four cycles, and device batch 32.
 Both budgets produce 1,048,576 supervised predictions per update, but they use different text-target and episode counts.
 
-| Setting or count | `rlm-d24.jsonc` | `rlm-d24-c511-m128.jsonc` |
+| Setting or count | `rlm-d24-c1023-m512.jsonc` | `rlm-d24-c511-m128.jsonc` |
 | --- | ---: | ---: |
 | Text length `L` | 1023 | 511 |
 | Memory slots `M` | 512 | 128 |

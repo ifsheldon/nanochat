@@ -25,30 +25,6 @@ from nanochat.rlm_latest import LatestCheckpoint
 from nanochat.rlm_training import TrainingConfig, checkpoint_metadata, measured_update, train_update
 
 
-class _GlooWork:
-    """Gloo lacks the Work Future API used by the NCCL production optimizer."""
-
-    def __init__(self, work):
-        self.work = work
-
-    def get_future(self):
-        return self
-
-    def wait(self):
-        return self.work.wait()
-
-
-def _gloo_collective(function, reduction_input=None):
-    """Retain real CPU collectives while adapting NCCL-only AVG/Future APIs."""
-    def call(*args, **kwargs):
-        if reduction_input is not None and kwargs.get("op") == dist.ReduceOp.AVG:
-            args[reduction_input].div_(dist.get_world_size(kwargs.get("group")))
-            kwargs["op"] = dist.ReduceOp.SUM
-        work = function(*args, **kwargs)
-        return _GlooWork(work) if kwargs.get("async_op") else work
-    return call
-
-
 @contextmanager
 def _cpu_execution():
     previous_threads = torch.get_num_threads()
@@ -59,9 +35,6 @@ def _cpu_execution():
         for name in ("adamw_step_fused", "muon_step_fused"):
             function = getattr(optim_module, name)
             stack.enter_context(patch.object(optim_module, name, function._torchdynamo_orig_callable))
-        for name, reduction_input in (("all_reduce", 0), ("reduce_scatter_tensor", 1),
-                                      ("all_gather_into_tensor", None)):
-            stack.enter_context(patch.object(dist, name, _gloo_collective(getattr(dist, name), reduction_input)))
         try:
             yield
         finally:
@@ -198,6 +171,34 @@ def test_training_resumes_one_two_four_one_workers_with_same_global_updates(tmp_
     metadata = LatestCheckpoint(tmp_path).metadata()
     assert metadata["step"] == 4
     assert metadata["distributed"]["world_size"] == 1
+
+
+def _two_rank_worker(rank, directory):
+    directory = Path(directory)
+    runtime = _runtime(rank, 2, directory, "two_rank")
+    try:
+        with _cpu_execution():
+            model, optimizer = _model_optimizer()
+            config = _config()
+            metrics, _ = measured_update(
+                model, model.forward_cycle, optimizer, _loader(0, rank, 2),
+                config, 0, 0, runtime=runtime,
+            )
+            reference = torch.load(directory / "reference-1.pt", weights_only=True)
+            _assert_tensor_state(model.state_dict(), reference["model"], f"rank{rank}.model")
+            assert metrics["loss"] == pytest.approx(reference["metrics"]["loss"], rel=1e-6)
+            gathered_optimizer = OptimizerStateLayout.from_optimizer(optimizer).gather(
+                optimizer.state_dict(), runtime.checkpoint_group,
+            )
+            if rank == 0:
+                _assert_tensor_state(gathered_optimizer["state"], reference["optimizer"]["state"], "optimizer")
+    finally:
+        runtime.close()
+
+
+def test_two_rank_cpu_gloo_update_matches_single_process(tmp_path):
+    _reference_updates(tmp_path)
+    mp.spawn(_two_rank_worker, args=(str(tmp_path),), nprocs=2, join=True)
 
 
 def _oom_worker(rank, world_size, directory):

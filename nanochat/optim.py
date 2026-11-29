@@ -332,16 +332,16 @@ class MuonAdamW(torch.optim.Optimizer):
                 raise RuntimeError("Missing gradient for trainable AdamW parameter; optimizer step aborted")
             if world_size == 1:
                 # Single rank: no communication, update the full param in place
-                param_infos[p] = dict(future=None, grad=grad, grad_slice=grad, is_small=True)
+                param_infos[p] = dict(work=None, grad=grad, grad_slice=grad, is_small=True)
             elif p.numel() < 1024:
                 # Small params: all_reduce (no scatter/gather needed)
-                param_infos[p] = dict(future=None, grad=grad, grad_slice=grad, is_small=True)
+                param_infos[p] = dict(work=None, grad=grad, grad_slice=grad, is_small=True)
             else:
                 # Large params: reduce_scatter
                 assert grad.shape[0] % world_size == 0, f"AdamW reduce_scatter requires shape[0] ({grad.shape[0]}) divisible by world_size ({world_size})"
                 rank_size = grad.shape[0] // world_size
                 grad_slice = torch.empty_like(grad[:rank_size])
-                param_infos[p] = dict(future=None, grad=grad, grad_slice=grad_slice, is_small=False)
+                param_infos[p] = dict(work=None, grad=grad, grad_slice=grad_slice, is_small=False)
         return dict(param_infos=param_infos)
 
     def _prepare_muon(self, group: dict, world_size: int) -> dict:
@@ -352,7 +352,7 @@ class MuonAdamW(torch.optim.Optimizer):
         if world_size == 1:
             # Single rank: this rank owns all params, the stacked grads are the "chunk"
             grad_chunk = torch.stack([p.grad for p in params])
-            return dict(future=None, grad_chunk=grad_chunk, stacked_grads=None, chunk_size=len(params))
+            return dict(work=None, grad_chunk=grad_chunk, stacked_grads=None, chunk_size=len(params))
         chunk_size = (len(params) + world_size - 1) // world_size
         padded_num_params = chunk_size * world_size
         p = params[0]
@@ -367,7 +367,7 @@ class MuonAdamW(torch.optim.Optimizer):
 
         # Reduce_scatter to get this rank's chunk
         grad_chunk = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
-        return dict(future=None, grad_chunk=grad_chunk, stacked_grads=stacked_grads, chunk_size=chunk_size)
+        return dict(work=None, grad_chunk=grad_chunk, stacked_grads=stacked_grads, chunk_size=chunk_size)
 
     def _launch_reductions(self, reduce_infos, world_size):
         """Launch transport only after every worker finishes local preparation."""
@@ -380,20 +380,20 @@ class MuonAdamW(torch.optim.Optimizer):
                         work = dist.all_reduce(pinfo['grad'], op=dist.ReduceOp.AVG, async_op=True)
                     else:
                         work = dist.reduce_scatter_tensor(pinfo['grad_slice'], pinfo['grad'], op=dist.ReduceOp.AVG, async_op=True)
-                    pinfo['future'] = work.get_future()
+                    pinfo['work'] = work
             else:
-                info['future'] = dist.reduce_scatter_tensor(
+                info['work'] = dist.reduce_scatter_tensor(
                     info['grad_chunk'], info['stacked_grads'], op=dist.ReduceOp.AVG, async_op=True,
-                ).get_future()
+                )
 
     def _wait_reductions(self, reduce_infos):
         """Keep transport failures outside the coordinated local compute phase."""
         for group, info in zip(self.param_groups, reduce_infos):
             infos = info['param_infos'].values() if group['kind'] == 'adamw' else (info,)
             for item in infos:
-                if item['future'] is not None:
-                    item['future'].wait()
-                    item['future'] = None
+                if item['work'] is not None:
+                    item['work'].wait()
+                    item['work'] = None
 
     def _compute_adamw(self, group: dict, info: dict, gather_list: list, rank: int, world_size: int) -> None:
         """Compute AdamW updates and describe gathers without launching them."""
@@ -427,7 +427,7 @@ class MuonAdamW(torch.optim.Optimizer):
 
             # Large params need all_gather
             if not pinfo['is_small']:
-                gather_list.append(dict(future=None, output=p, input=p_slice, params=None))
+                gather_list.append(dict(work=None, output=p, input=p_slice, params=None))
 
     def _compute_muon(self, group: dict, info: dict, gather_list: list, rank: int) -> None:
         """Compute Muon updates and prepare gather inputs without communication."""
@@ -464,7 +464,7 @@ class MuonAdamW(torch.optim.Optimizer):
 
         if info['stacked_grads'] is None:
             # Single rank: no gather needed, the updated stack maps directly onto the params
-            gather_list.append(dict(future=None, input=None, output=stacked_owned, params=params))
+            gather_list.append(dict(work=None, input=None, output=stacked_owned, params=params))
             return
 
         # Reduced gradients are consumed. Reuse their chunk for the gather input
@@ -477,14 +477,14 @@ class MuonAdamW(torch.optim.Optimizer):
 
         # Reuse stacked_grads buffer for all_gather output
         stacked_params = info["stacked_grads"]
-        gather_list.append(dict(future=None, input=updated_params, output=stacked_params, params=params))
+        gather_list.append(dict(work=None, input=updated_params, output=stacked_params, params=params))
 
     def _launch_gathers(self, gather_list):
         for info in gather_list:
             if info['input'] is not None:
-                info['future'] = dist.all_gather_into_tensor(
+                info['work'] = dist.all_gather_into_tensor(
                     info['output'], info['input'], async_op=True,
-                ).get_future()
+                )
 
     def _finish_gathers(self, gather_list: list) -> None:
         """Copy gathered Muon params back after transport has completed."""
@@ -551,6 +551,7 @@ class MuonAdamW(torch.optim.Optimizer):
         gather_list = local_phase(compute, "compute optimizer updates")
         self._launch_gathers(gather_list)
         for info in gather_list:
-            if info['future'] is not None:
-                info['future'].wait()
+            if info['work'] is not None:
+                info['work'].wait()
+                info['work'] = None
         local_phase(lambda: self._finish_gathers(gather_list), "copy gathered optimizer parameters")

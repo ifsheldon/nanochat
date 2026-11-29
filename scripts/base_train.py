@@ -33,7 +33,7 @@ from nanochat.gpt import GPT, GPTConfig, Linear
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
-from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint
+from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint, load_checkpoint_metadata
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.training_runtime import check_training_memory, require_finite_loss
@@ -148,22 +148,44 @@ def build_model_meta(depth):
         model_meta = GPT(config)
     return model_meta
 
+def _validate_resume_model_config(requested_config, checkpoint_config):
+    """Ensure resume requests the exact saved GPT architecture before loading weights."""
+    if not isinstance(checkpoint_config, dict):
+        raise ValueError("Cannot resume base_train: checkpoint metadata is missing a valid model_config")
+    expected = dict(checkpoint_config)
+    if "window_pattern" not in expected:
+        expected["window_pattern"] = "L"
+    mismatches = [
+        f"{key}: requested {requested_config.get(key)!r} != checkpoint {expected.get(key)!r}"
+        for key in requested_config
+        if requested_config.get(key) != expected.get(key)
+    ]
+    if mismatches:
+        raise ValueError("Cannot resume base_train with mismatched model_config: " + "; ".join(mismatches))
+
+
 # Build the model, move to device, init the weights
 model = build_model_meta(args.depth) # 1) Build on meta device (only shapes/dtypes, no data)
 model_config = model.config
 model_config_kwargs = asdict(model_config)
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
-model.to_empty(device=device) # 2) All tensors get storage on target device but with uninitialized (garbage) data
-model.init_weights() # 3) All tensors get initialized
 
-# If we are resuming, overwrite the model parameters with those of the checkpoint
 base_dir = get_base_dir()
 output_dirname = args.model_tag if args.model_tag else f"d{args.depth}" # e.g. d12
 checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 resuming = args.resume_from_step != -1
 if resuming:
     print0(f"Resuming optimization from step {args.resume_from_step}")
+    resume_meta_preview = load_checkpoint_metadata(checkpoint_dir, args.resume_from_step, load_optimizer=True, rank=ddp_rank)
+    _validate_resume_model_config(model_config_kwargs, resume_meta_preview.get("model_config"))
+
+model.to_empty(device=device) # 2) All tensors get storage on target device but with uninitialized (garbage) data
+model.init_weights() # 3) All tensors get initialized
+
+# If we are resuming, overwrite the model parameters with those of the checkpoint
+if resuming:
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
+    _validate_resume_model_config(model_config_kwargs, meta_data.get("model_config"))
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data # free up this memory after the copy
 

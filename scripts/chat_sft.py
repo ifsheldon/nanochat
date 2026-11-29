@@ -22,7 +22,16 @@ import wandb
 import torch
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_token_bytes
-from nanochat.checkpoint_manager import save_checkpoint, load_model, load_optimizer_state
+from nanochat.checkpoint_manager import (
+    CheckpointPublicationMismatchError,
+    build_model_from_state,
+    checkpoint_is_complete,
+    find_largest_model,
+    find_last_step,
+    load_checkpoint,
+    load_checkpoint_metadata,
+    save_checkpoint,
+)
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.sft_dataloader import sft_data_loader_bos_bestfit
 from nanochat.sft_training import SFTProgress, sft_lr_multiplier
@@ -103,8 +112,125 @@ wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-sf
 if not HAS_FA3:
     print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback. Training will be less efficient.")
 
-# Load the model and tokenizer
-model, tokenizer, meta = load_model("base", device, phase="train", model_tag=args.model_tag, step=args.model_step)
+def _load_base_checkpoint_for_sft(
+    checkpoints_dir,
+    device,
+    *,
+    ddp,
+    ddp_rank,
+    ddp_world_size,
+    model_tag=None,
+    model_step=None,
+    load_optimizer=True,
+    max_attempts=5,
+):
+    """Resolve one base (model_tag, step, publication_id) on rank 0 and verify across all ranks."""
+    for attempt in range(max_attempts):
+        selection = None
+        selection_error = None
+        retryable_selection = False
+        if ddp_rank == 0:
+            try:
+                resolved_tag = model_tag if model_tag is not None else find_largest_model(checkpoints_dir)
+                checkpoint_dir = os.path.join(checkpoints_dir, resolved_tag)
+                resolved_step = model_step if model_step is not None else find_last_step(checkpoint_dir)
+                meta_preview = load_checkpoint_metadata(checkpoint_dir, resolved_step, load_optimizer=False, rank=0)
+                publication_id = meta_preview.get("publication_id")
+                has_optimizer = False
+                if load_optimizer:
+                    if "optimizer_shards" in meta_preview:
+                        opt_meta = meta_preview["optimizer_shards"]
+                        ranks = opt_meta.get("ranks", []) if isinstance(opt_meta, dict) else []
+                        has_optimizer = (
+                            isinstance(opt_meta, dict)
+                            and opt_meta.get("saved") is True
+                            and all(any(type(x) is int and x == r for x in ranks) for r in range(ddp_world_size))
+                        )
+                    else:
+                        has_optimizer = all(
+                            checkpoint_is_complete(checkpoint_dir, resolved_step, load_optimizer=True, rank=r)
+                            for r in range(ddp_world_size)
+                        )
+                selection = (resolved_tag, resolved_step, publication_id, has_optimizer)
+            except FileNotFoundError as exc:
+                selection_error = exc
+                retryable_selection = os.path.isdir(checkpoints_dir) and (
+                    model_tag is None or os.path.isdir(os.path.join(checkpoints_dir, model_tag))
+                )
+            except Exception as exc:
+                selection_error = exc
+
+        if ddp:
+            payload = [selection, selection_error, retryable_selection]
+            dist.broadcast_object_list(payload, src=0)
+            selection, selection_error, retryable_selection = payload
+
+        if selection_error is not None:
+            if retryable_selection and attempt + 1 < max_attempts:
+                time.sleep(0.02 * (attempt + 1))
+                continue
+            raise selection_error
+
+        resolved_tag, resolved_step, publication_id, has_optimizer = selection
+        checkpoint_dir = os.path.join(checkpoints_dir, resolved_tag)
+        load_opt_now = bool(load_optimizer and has_optimizer)
+        model_data = optimizer_data = meta_data = None
+        attempt_error = None
+        mismatch = False
+        try:
+            model_data, optimizer_data, meta_data = load_checkpoint(
+                checkpoint_dir,
+                resolved_step,
+                device,
+                load_optimizer=load_opt_now,
+                rank=ddp_rank,
+                expected_publication_id=publication_id,
+            )
+        except (CheckpointPublicationMismatchError, FileNotFoundError) as exc:
+            mismatch = True
+            attempt_error = f"{type(exc).__name__}: {exc}"
+        except Exception as exc:
+            attempt_error = f"{type(exc).__name__}: {exc}"
+
+        if ddp:
+            outcomes = [None] * ddp_world_size
+            dist.all_gather_object(outcomes, (mismatch, attempt_error))
+        else:
+            outcomes = [(mismatch, attempt_error)]
+
+        fatal_error = next((err for is_mismatch, err in outcomes if err is not None and not is_mismatch), None)
+        if fatal_error is not None:
+            del model_data, optimizer_data, meta_data
+            raise RuntimeError(f"Failed to load base checkpoint ({resolved_tag}, step={resolved_step}): {fatal_error}")
+
+        if any(is_mismatch for is_mismatch, _ in outcomes):
+            del model_data, optimizer_data, meta_data
+            if attempt + 1 < max_attempts:
+                time.sleep(0.02 * (attempt + 1))
+                continue
+            mismatch_error = next(err for is_mismatch, err in outcomes if is_mismatch)
+            raise RuntimeError(
+                f"Failed to load consistent base checkpoint after {max_attempts} attempts: {mismatch_error}"
+            )
+
+        print0(f"Loading model from {checkpoint_dir} with step {resolved_step}")
+        return model_data, optimizer_data, meta_data
+
+
+# Load and verify model weights (and optimizer shard when requested) against one publication
+base_dir = get_base_dir()
+model_data, optimizer_data, meta = _load_base_checkpoint_for_sft(
+    os.path.join(base_dir, "base_checkpoints"),
+    device,
+    ddp=ddp,
+    ddp_rank=ddp_rank,
+    ddp_world_size=ddp_world_size,
+    model_tag=args.model_tag,
+    model_step=args.model_step,
+    load_optimizer=bool(args.load_optimizer),
+)
+model, tokenizer, meta = build_model_from_state(model_data, meta, device, phase="train")
+del model_data
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
 pretrain_user_config = meta.get("user_config", {})
@@ -145,19 +271,19 @@ token_bytes = get_token_bytes(device=device)
 optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_lr=args.embedding_lr, matrix_lr=args.matrix_lr, weight_decay=0.0)
 
 # Optionally warm-start optimizer from pretrained checkpoint (momentum buffers etc.)
-# Note: load_state_dict overwrites param_group metadata (LRs, betas, etc.) with the
-# pretrained values. Since pretraining warmdown brings LRs to ~0, we must save and
-# restore our fresh SFT LRs after loading.
-base_dir = get_base_dir()
+# Note: load_state_dict overwrites param_group metadata (LRs, betas, weight_decay, etc.) with the
+# pretrained values. Since pretraining warmdown brings LRs to ~0 and intermediate checkpoints have
+# nonzero Muon weight decay, we must restore SFT LRs and zero Muon weight_decay after loading.
 if args.load_optimizer:
-    optimizer_data = load_optimizer_state("base", device, rank=ddp_rank, model_tag=args.model_tag, step=args.model_step)
     if optimizer_data is not None:
         base_lrs = [group["lr"] for group in optimizer.param_groups]
         optimizer.load_state_dict(optimizer_data)
         del optimizer_data
         for group, base_lr in zip(optimizer.param_groups, base_lrs):
             group["lr"] = base_lr
-        print0("Loaded optimizer state from pretrained checkpoint (momentum buffers only, LRs reset)")
+            if group.get("kind") == "muon":
+                group["weight_decay"] = 0.0
+        print0("Loaded optimizer state from pretrained checkpoint (momentum buffers only, LRs reset, Muon weight_decay=0.0)")
     else:
         print0("WARNING: optimizer checkpoint not found, starting with fresh optimizer (slightly worse)")
 
@@ -179,14 +305,18 @@ train_tasks = [
 ]
 train_dataset = TaskMixture(train_tasks)
 print0(f"Training mixture: {len(train_dataset):,} rows (MMLU x{args.mmlu_epochs}, GSM8K x{args.gsm8k_epochs})")
-val_dataset = TaskMixture([
-    SmolTalk(split="test"), # 24K rows in test set
-    MMLU(subset="all", split="test", stop=5200), # 14K rows in test set, use only 5.2K to match the train ratios
-    GSM8K(subset="main", split="test", stop=420), # 1.32K rows in test set, use only 420 to match the train ratios
-]) # total: 24K + 5.2K + 0.42K ~= 29.6K rows
+val_dataset = None
+if args.eval_every > 0:
+    val_dataset = TaskMixture([
+        SmolTalk(split="test"), # 24K rows in test set
+        MMLU(subset="all", split="test", stop=5200), # 14K rows in test set, use only 5.2K to match the train ratios
+        GSM8K(subset="main", split="test", stop=420), # 1.32K rows in test set, use only 420 to match the train ratios
+    ]) # total: 24K + 5.2K + 0.42K ~= 29.6K rows
 # Keep prefetched data separate from completed optimizer progress.
 def sft_data_generator_bos_bestfit(split, buffer_size=100):
     assert split in {"train", "val"}, "split must be 'train' or 'val'"
+    if split == "val" and val_dataset is None:
+        raise RuntimeError("Validation dataset requested while validation is disabled")
     dataset = train_dataset if split == "train" else val_dataset
     return sft_data_loader_bos_bestfit(
         dataset, tokenizer, args.device_batch_size, args.max_seq_len, device,
@@ -195,7 +325,7 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
     )
 
 train_loader = sft_data_generator_bos_bestfit("train")
-build_val_loader = lambda: ((x, y) for x, y, _ in sft_data_generator_bos_bestfit("val"))
+build_val_loader = (lambda: ((x, y) for x, y, _ in sft_data_generator_bos_bestfit("val"))) if args.eval_every > 0 else None
 training_progress = SFTProgress(len(train_dataset), args.num_iterations)
 
 def get_lr_multiplier(progress):
@@ -212,7 +342,8 @@ def get_muon_momentum(it):
 # -----------------------------------------------------------------------------
 # Training loop
 x, y, data_state = next(train_loader) # prefetch the very first batch of data
-min_val_bpb = float("inf")
+val_bpb = None
+min_val_bpb = None
 smooth_train_loss = 0 # EMA of training loss
 ema_beta = 0.9 # EMA decay factor
 total_training_time = 0 # total wall-clock time of training
@@ -229,13 +360,13 @@ while True:
         last_step = bool(last_step_tensor.item())
 
     # once in a while: evaluate the val bpb (all ranks participate)
-    if last_step or (args.eval_every > 0 and step % args.eval_every == 0):
+    if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
         model.eval()
         val_loader = build_val_loader()
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
         val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
-        if val_bpb < min_val_bpb:
+        if min_val_bpb is None or val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
         wandb_run.log({
             "step": step,
@@ -388,7 +519,10 @@ while True:
 # print a few more stats
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")
 print0(f"Total training time: {total_training_time/60:.2f}m")
-print0(f"Minimum validation bpb: {min_val_bpb:.4f}")
+if min_val_bpb is not None:
+    print0(f"Minimum validation bpb: {min_val_bpb:.4f}")
+else:
+    print0("Minimum validation bpb: unmeasured")
 
 # cleanup
 wandb_run.finish() # wandb run finish

@@ -89,7 +89,7 @@ def write_json(path, value):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--num-gpus", type=int, choices=(1, 2, 4), required=True,
                         help="use the first N visible H100s; required for fresh training and resume")
     parser.add_argument("--assets", type=Path, help="verified embedding-only seed bundle; required for a fresh run")

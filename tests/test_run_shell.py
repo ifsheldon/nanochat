@@ -142,3 +142,193 @@ for name in ("tokenizer.pkl", "token_bytes.pt"):
         assert not command_file.exists()
     if tokenizer_state in ("complete", "partial"):
         assert (run / "tokenizer" / "tokenizer.pkl").read_bytes() == b"existing-tokenizer"
+
+
+def _make_poisoned_checkout_and_uv_stub(tmp_path):
+    checkout_b = tmp_path / "checkout B with spaces"
+    (checkout_b / "nanochat").mkdir(parents=True)
+    (checkout_b / "scripts").mkdir(parents=True)
+    (checkout_b / "nanochat" / "__init__.py").touch()
+    (checkout_b / "scripts" / "__init__.py").touch()
+    (checkout_b / "nanochat" / "paths.py").write_text("raise AssertionError('Imported nanochat.paths from checkout B')\n")
+    (checkout_b / "scripts" / "h100_rlm.py").write_text("raise AssertionError('Imported scripts.h100_rlm from checkout B')\n")
+    binary_dir = tmp_path / "bin"
+    binary_dir.mkdir()
+    uv = binary_dir / "uv"
+    uv.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} - \"$@\" <<'PY'\n"
+        "import json, os, sys\n"
+        "import nanochat.paths as paths\n"
+        "import scripts.h100_rlm as launcher\n"
+        "print(json.dumps({\n"
+        "    'cwd': os.getcwd(),\n"
+        "    'args': sys.argv[1:],\n"
+        "    'uv_cache': os.environ.get('UV_CACHE_DIR'),\n"
+        "    'paths_file': paths.__file__,\n"
+        "    'launcher_file': launcher.__file__,\n"
+        "    'default_run_dir': str(paths.get_run_dir()),\n"
+        "    'default_datasets_dir': str(paths.get_datasets_dir()),\n"
+        "}))\n"
+        "PY\n"
+    )
+    uv.chmod(0o700)
+    return checkout_b, binary_dir
+
+
+@pytest.mark.parametrize("equals_form", [False, True])
+@pytest.mark.parametrize("explicit_uv_cache", [False, True])
+def test_h100_wrapper_from_other_checkout_anchors_caller_paths_and_imports_repo_a(tmp_path, equals_form, explicit_uv_cache):
+    repo_a = Path(__file__).resolve().parents[1]
+    checkout_b, binary_dir = _make_poisoned_checkout_and_uv_stub(tmp_path)
+    environment = {key: value for key, value in os.environ.items() if key not in (
+        "UV_CACHE_DIR", "HF_XET_CACHE", "NANOCHAT_BASE_DIR", "NANOCHAT_DATASETS_DIR", "NANOCHAT_RUN_NAME", "PYTHONPATH",
+    )}
+    environment["PATH"] = str(binary_dir) + os.pathsep + environment["PATH"]
+    if explicit_uv_cache:
+        environment["UV_CACHE_DIR"] = "rel uv cache"
+
+    pairs = [
+        ("--assets", "rel seed"),
+        ("--model-profile", "rel profile.jsonc"),
+        ("--output-dir", "rel run"),
+        ("--datasets-dir", "rel data"),
+    ]
+    cli = ["--num-gpus", "1", "--total-batch-token-size", "1047552"]
+    for flag, value in pairs:
+        if equals_form:
+            cli.append(f"{flag}={value}")
+        else:
+            cli.extend((flag, value))
+
+    result = subprocess.run(
+        ["bash", str(repo_a / "runs" / "runh100_rlm.sh"), *cli],
+        cwd=checkout_b, env=environment, capture_output=True, text=True, check=True,
+    )
+    recorded = json.loads(result.stdout)
+    assert Path(recorded["cwd"]) == repo_a
+    assert Path(recorded["paths_file"]) == repo_a / "nanochat" / "paths.py"
+    assert Path(recorded["launcher_file"]) == repo_a / "scripts" / "h100_rlm.py"
+    expected_uv_cache = checkout_b / ("rel uv cache" if explicit_uv_cache else "rel run/cache/uv")
+    assert recorded["uv_cache"] == str(expected_uv_cache)
+
+    forwarded = recorded["args"]
+    assert forwarded[:6] == ["run", "--locked", "--python", "3.10.21", "--extra", "gpu"]
+    script_args = forwarded[forwarded.index("scripts.h100_rlm") + 1:]
+    for flag, value in pairs:
+        anchored = str(checkout_b / value)
+        if equals_form:
+            assert f"{flag}={anchored}" in script_args
+        else:
+            index = script_args.index(flag)
+            assert script_args[index + 1] == anchored
+
+
+def test_h100_wrapper_from_other_checkout_keeps_repo_a_defaults_when_omitted(tmp_path):
+    repo_a = Path(__file__).resolve().parents[1]
+    checkout_b, binary_dir = _make_poisoned_checkout_and_uv_stub(tmp_path)
+    environment = {key: value for key, value in os.environ.items() if key not in (
+        "UV_CACHE_DIR", "HF_XET_CACHE", "NANOCHAT_BASE_DIR", "NANOCHAT_DATASETS_DIR", "NANOCHAT_RUN_NAME", "PYTHONPATH",
+    )}
+    environment["PATH"] = str(binary_dir) + os.pathsep + environment["PATH"]
+    result = subprocess.run(
+        ["bash", str(repo_a / "runs" / "runh100_rlm.sh"), "--num-gpus", "1",
+         "--assets", "rel-seed", "--model-profile", "rel-profile.jsonc", "--total-batch-token-size", "1047552"],
+        cwd=checkout_b, env=environment, capture_output=True, text=True, check=True,
+    )
+    recorded = json.loads(result.stdout)
+    assert Path(recorded["cwd"]) == repo_a
+    assert recorded["uv_cache"] == str(repo_a / "training_run" / "pretrain-1" / "cache" / "uv")
+    assert recorded["default_run_dir"] == str(repo_a / "training_run" / "pretrain-1")
+    assert recorded["default_datasets_dir"] == str(repo_a / "datasets")
+
+
+@pytest.mark.parametrize("kind", ["traversal", "symlink"])
+@pytest.mark.parametrize("flag", ["--output-dir", "--assets", "--model-profile", "--datasets-dir"])
+def test_h100_wrapper_preserves_traversal_and_symlink_rejections_from_caller_dir(tmp_path, kind, flag):
+    from scripts.h100_rlm import checked_path, parse_args
+
+    repo_a = Path(__file__).resolve().parents[1]
+    checkout_b, binary_dir = _make_poisoned_checkout_and_uv_stub(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (checkout_b / "sym").symlink_to(outside, target_is_directory=True)
+    bad_value = "../outside/target" if kind == "traversal" else "sym/target"
+    environment = {key: value for key, value in os.environ.items() if key not in (
+        "UV_CACHE_DIR", "HF_XET_CACHE", "NANOCHAT_BASE_DIR", "NANOCHAT_DATASETS_DIR", "NANOCHAT_RUN_NAME", "PYTHONPATH",
+    )}
+    environment["PATH"] = str(binary_dir) + os.pathsep + environment["PATH"]
+
+    cli = ["--num-gpus", "1", "--total-batch-token-size", "1047552"]
+    if flag != "--assets":
+        cli.extend(["--assets", "ok-assets"])
+    if flag != "--model-profile":
+        cli.extend(["--model-profile", "ok-profile.jsonc"])
+    cli.extend([flag, bad_value])
+
+    result = subprocess.run(
+        ["bash", str(repo_a / "runs" / "runh100_rlm.sh"), *cli],
+        cwd=checkout_b, env=environment, capture_output=True, text=True, check=False,
+    )
+    expected_msg = "parent-directory traversal" if kind == "traversal" else "symlinks"
+    if flag == "--output-dir":
+        assert result.returncode != 0
+        assert expected_msg in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        recorded = json.loads(result.stdout)
+        script_args = recorded["args"][recorded["args"].index("scripts.h100_rlm") + 1:]
+        parsed = parse_args(script_args)
+        attr = flag.lstrip("-").replace("-", "_")
+        with pytest.raises(ValueError, match=expected_msg):
+            checked_path(getattr(parsed, attr), directory=flag in ("--assets", "--datasets-dir"), must_exist=False)
+
+
+def test_h100_wrapper_handles_empty_values_flags_and_symlinked_caller_cwd(tmp_path):
+    repo_a = Path(__file__).resolve().parents[1]
+    checkout_b, binary_dir = _make_poisoned_checkout_and_uv_stub(tmp_path)
+    real_cwd = tmp_path / "real_work"
+    real_cwd.mkdir()
+    symlink_cwd = tmp_path / "sym_work"
+    symlink_cwd.symlink_to(real_cwd, target_is_directory=True)
+    environment = {key: value for key, value in os.environ.items() if key not in (
+        "UV_CACHE_DIR", "HF_XET_CACHE", "NANOCHAT_BASE_DIR", "NANOCHAT_DATASETS_DIR", "NANOCHAT_RUN_NAME", "PYTHONPATH",
+    )}
+    environment["PATH"] = str(binary_dir) + os.pathsep + environment["PATH"]
+
+    # 1. Symlinked caller CWD uses physical path (pwd -P) so checked_path accepts clean relative args.
+    ok_res = subprocess.run(
+        ["bash", str(repo_a / "runs" / "runh100_rlm.sh"), "--num-gpus", "1",
+         "--assets", "rel-assets", "--model-profile", "rel-prof.jsonc",
+         "--output-dir", "rel-out", "--total-batch-token-size", "1047552"],
+        cwd=symlink_cwd, env=environment, capture_output=True, text=True, check=True,
+    )
+    ok_args = json.loads(ok_res.stdout)["args"]
+    assert ok_args[ok_args.index("--output-dir") + 1] == str(real_cwd / "rel-out")
+
+    # 2. Empty --output-dir="" anchors to caller dir, never repo_a.
+    empty_res = subprocess.run(
+        ["bash", str(repo_a / "runs" / "runh100_rlm.sh"), "--num-gpus", "1",
+         "--assets", "rel-assets", "--model-profile", "rel-prof.jsonc",
+         "--output-dir=", "--total-batch-token-size", "1047552"],
+        cwd=checkout_b, env=environment, capture_output=True, text=True, check=True,
+    )
+    empty_args = json.loads(empty_res.stdout)["args"]
+    assert f"--output-dir={checkout_b}" in empty_args
+
+    # 3. Missing value followed by --help still lets argparse report missing --assets value cleanly.
+    help_res = subprocess.run(
+        ["bash", str(repo_a / "runs" / "runh100_rlm.sh"), "--assets", "--help"],
+        cwd=checkout_b, env=environment, capture_output=True, text=True, check=False,
+    )
+    assert help_res.returncode == 2
+    assert "argument --assets: expected one argument" in help_res.stderr
+
+    # 4. Abbreviated flags like --output are rejected cleanly (allow_abbrev=False).
+    abbrev_res = subprocess.run(
+        ["bash", str(repo_a / "runs" / "runh100_rlm.sh"), "--num-gpus", "1",
+         "--assets", "rel-assets", "--model-profile", "rel-prof.jsonc",
+         "--output", "rel-out", "--total-batch-token-size", "1047552"],
+        cwd=checkout_b, env=environment, capture_output=True, text=True, check=False,
+    )
+    assert abbrev_res.returncode != 0
+    assert "unrecognized arguments: --output rel-out" in abbrev_res.stderr

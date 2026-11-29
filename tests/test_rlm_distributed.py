@@ -111,6 +111,36 @@ def test_resume_preserves_rank_state_or_repartitions_from_earliest_cursor():
     assert resume_worker_state(metadata, 0, 1)["dataloader_state_dict"] == states[1]["dataloader_state_dict"]
 
 
+def test_resume_preserves_global_rg_idx_in_earliest_cursor():
+    states = [
+        {"dataloader_state_dict": {"epoch": 1, "pq_idx": 2, "rg_idx": 0, "global_rg_idx": 4}, "rng_state": {"cpu": [1]}},
+        {"dataloader_state_dict": {"epoch": 1, "pq_idx": 1, "rg_idx": 1, "global_rg_idx": 3}, "rng_state": {"cpu": [2]}},
+    ]
+    metadata = {**states[0], "distributed": {"world_size": 2, "rank_states": states}}
+    for rank in range(2):
+        assert resume_worker_state(metadata, rank, 2) == states[rank]
+    for rank in range(4):
+        restored = resume_worker_state(metadata, rank, 4)
+        assert restored["dataloader_state_dict"] == {"epoch": 1, "pq_idx": 1, "rg_idx": 1, "global_rg_idx": 3}
+        assert restored["rng_state"] == states[rank % 2]["rng_state"]
+
+
+def test_resume_handles_same_shard_none_or_mixed_global_rg_idx():
+    states = [
+        {"dataloader_state_dict": {"epoch": 1, "pq_idx": 5, "rg_idx": 0, "global_rg_idx": 50}, "rng_state": {"cpu": [1]}},
+        {"dataloader_state_dict": {"epoch": 1, "pq_idx": 5, "rg_idx": 2}, "rng_state": {"cpu": [2]}},
+    ]
+    metadata = {**states[0], "distributed": {"world_size": 2, "rank_states": states}}
+    assert resume_worker_state(metadata, 0, 1)["dataloader_state_dict"]["rg_idx"] == 0
+
+    states_none = [
+        {"dataloader_state_dict": {"epoch": 1, "pq_idx": 5, "rg_idx": 3, "global_rg_idx": None}, "rng_state": {"cpu": [1]}},
+        {"dataloader_state_dict": {"epoch": 1, "pq_idx": 5, "rg_idx": 1, "global_rg_idx": 12}, "rng_state": {"cpu": [2]}},
+    ]
+    metadata_none = {**states_none[0], "distributed": {"world_size": 2, "rank_states": states_none}}
+    assert resume_worker_state(metadata_none, 0, 1)["dataloader_state_dict"]["rg_idx"] == 1
+
+
 def test_single_worker_checkpoint_can_resume_on_multiple_workers():
     metadata = {"dataloader_state_dict": {"epoch": 1, "pq_idx": 3, "rg_idx": 7},
                 "rng_state": {"cpu": [42], "cuda": None}}

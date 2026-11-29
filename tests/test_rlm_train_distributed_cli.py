@@ -20,7 +20,7 @@ from test_rlm_distributed_training import _cpu_execution
 from test_rlm_train_cli import TinyTokenizer
 
 
-def _episodes(tokenizer, batch_size, sequence_length, *, split, device, resume_state_dict):
+def _episodes(tokenizer, batch_size, sequence_length, *, split, device, resume_state_dict, inventory_matches=False):
     assert split == "train" and device == "cpu"
     consumed = 0 if resume_state_dict is None else resume_state_dict["consumed"]
     rank = int(os.environ["RANK"])

@@ -22,13 +22,19 @@ import pyarrow.parquet as pq
 from nanochat.common import get_dist_info
 from nanochat.dataset import list_parquet_files
 
-def _document_batches(split, resume_state_dict, tokenizer_batch_size):
+def _nonempty_row_groups(pf):
+    """Return physical row-group indices in `pf` that contain at least one row."""
+    return [i for i in range(pf.num_row_groups) if pf.metadata.row_group(i).num_rows > 0]
+
+
+def _document_batches(split, resume_state_dict, tokenizer_batch_size, inventory_matches=False):
     """
     Infinite iterator over document batches (list of text strings) from parquet files.
 
-    Handles DDP sharding and approximate resume. Each yield is (text_batch, (pq_idx, rg_idx, epoch))
-    where text_batch is a list of document strings, indices track position for resumption,
-    and epoch counts how many times we've cycled through the dataset (starts at 1).
+    Handles DDP sharding across shard boundaries and approximate resume. Each yield is
+    (text_batch, (pq_idx, rg_idx, epoch, global_rg_idx)) where text_batch is a list of
+    document strings, indices track position for resumption, and epoch counts how many
+    times we've cycled through the dataset (starts at 1).
     """
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
 
@@ -39,42 +45,63 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
     resume_pq_idx = resume_state_dict["pq_idx"] if resume_state_dict is not None else 0
     resume_rg_idx = resume_state_dict["rg_idx"] if resume_state_dict is not None else None
     resume_epoch = resume_state_dict.get("epoch", 1) if resume_state_dict is not None else 1
+    resume_global_rg_idx = resume_state_dict.get("global_rg_idx") if resume_state_dict is not None else None
     first_pass = True
-    pq_idx = resume_pq_idx
     epoch = resume_epoch
+    global_rg_idx = 0
 
     while True:  # iterate infinitely (multi-epoch)
         pq_idx = resume_pq_idx if first_pass else 0
+        full_pass = (not first_pass) or (resume_state_dict is None)
+        yielded_in_pass = 0
         while pq_idx < len(parquet_paths):
             filepath = parquet_paths[pq_idx]
             pf = pq.ParquetFile(filepath)
-            # Start from resume point if resuming on same file, otherwise from DDP rank
+            nonempty_rgs = _nonempty_row_groups(pf)
             if first_pass and (resume_rg_idx is not None) and (pq_idx == resume_pq_idx):
-                base_idx = resume_rg_idx // ddp_world_size
-                base_idx += 1  # advance by 1 so we don't repeat data after resuming
-                rg_idx = base_idx * ddp_world_size + ddp_rank
-                if rg_idx >= pf.num_row_groups:
-                    pq_idx += 1
-                    continue
+                if inventory_matches and (resume_global_rg_idx is not None):
+                    local_before = sum(1 for idx in nonempty_rgs if idx < resume_rg_idx)
+                    shard_start_global_rg = resume_global_rg_idx - local_before
+                else:
+                    shard_start_global_rg = sum(
+                        len(_nonempty_row_groups(pq.ParquetFile(path)))
+                        for path in parquet_paths[:pq_idx]
+                    )
+                start_local = sum(1 for idx in nonempty_rgs if idx <= resume_rg_idx)
                 resume_rg_idx = None  # only do this once
             else:
-                rg_idx = ddp_rank
-            while rg_idx < pf.num_row_groups:
+                shard_start_global_rg = global_rg_idx
+                start_local = 0
+
+            current_global_rg = shard_start_global_rg + start_local
+            rg_offset = (ddp_rank - current_global_rg) % ddp_world_size
+            for local_pos in range(start_local + rg_offset, len(nonempty_rgs), ddp_world_size):
+                rg_idx = nonempty_rgs[local_pos]
+                batch_global_rg_idx = shard_start_global_rg + local_pos
                 rg = pf.read_row_group(rg_idx)
                 batch = rg.column('text').to_pylist()
                 for i in range(0, len(batch), tokenizer_batch_size):
-                    yield batch[i:i+tokenizer_batch_size], (pq_idx, rg_idx, epoch)
-                rg_idx += ddp_world_size
+                    yielded_in_pass += 1
+                    yield batch[i:i+tokenizer_batch_size], (pq_idx, rg_idx, epoch, batch_global_rg_idx)
+            global_rg_idx = shard_start_global_rg + len(nonempty_rgs)
             pq_idx += 1
+
+        if yielded_in_pass == 0 and full_pass:
+            raise ValueError(
+                f"Split {split!r} has {global_rg_idx} nonempty row groups for {ddp_world_size} workers "
+                f"(rank {ddp_rank} received zero batches in a full pass)"
+            )
         first_pass = False
         epoch += 1
+        global_rg_idx = 0
 
 
 def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer, B, T, split,
     tokenizer_threads=4, tokenizer_batch_size=128,
     device="cuda", resume_state_dict=None,
-    buffer_size=1000, crop_long_documents=True
+    buffer_size=1000, crop_long_documents=True,
+    inventory_matches=False,
 ):
     """
     BOS-aligned dataloader with Best-Fit Cropping.
@@ -101,14 +128,18 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     assert split in ["train", "val"], "split must be 'train' or 'val'"
 
     row_capacity = T + 1
-    batches = _document_batches(split, resume_state_dict, tokenizer_batch_size)
+    batches = _document_batches(split, resume_state_dict, tokenizer_batch_size, inventory_matches)
     bos_token = tokenizer.get_bos_token_id()
     doc_buffer = []
-    pq_idx, rg_idx, epoch = 0, 0, 1
+    pq_idx, rg_idx, epoch, global_rg_idx = 0, 0, 1, 0
 
     def refill_buffer():
-        nonlocal pq_idx, rg_idx, epoch
-        doc_batch, (pq_idx, rg_idx, epoch) = next(batches)
+        nonlocal pq_idx, rg_idx, epoch, global_rg_idx
+        doc_batch, cursor = next(batches)
+        if len(cursor) == 3:
+            pq_idx, rg_idx, epoch = cursor
+        else:
+            pq_idx, rg_idx, epoch, global_rg_idx = cursor
         token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
         for tokens in token_lists:
             doc_buffer.append(tokens[:row_capacity] if crop_long_documents else tokens)
@@ -159,7 +190,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
 
-        state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
+        state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch, "global_rg_idx": global_rg_idx}
 
         # Single HtoD copy into persistent GPU buffer and yield
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)

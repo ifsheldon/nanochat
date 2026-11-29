@@ -160,6 +160,8 @@ def resume_worker_state(metadata, rank, world_size):
         raise ValueError("Checkpoint has incomplete saved worker state")
     if world_size == saved_world_size:
         return states[rank]
-    cursor = min((state["dataloader_state_dict"] for state in states),
-                 key=lambda value: (value["epoch"], value["pq_idx"], value["rg_idx"]))
+    cursor = min(
+        (state["dataloader_state_dict"] for state in states),
+        key=lambda value: (value["epoch"], value["pq_idx"], value["rg_idx"]),
+    )
     return {"dataloader_state_dict": dict(cursor), "rng_state": states[rank % saved_world_size]["rng_state"]}

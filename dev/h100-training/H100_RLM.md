@@ -8,7 +8,6 @@ Every launch also requires `--model-profile PATH`; there is no default profile, 
 Fresh launches require `--total-batch-token-size`, the number of real-text targets across all GPUs per optimizer update; resume restores the saved budget when this option is omitted.
 The [training settings reference](../RLM_TRAINING_SETTINGS.md) explains episodes, accumulation, token counts, and every trainer/launcher option.
 The [H100 implementation plan](H100_MULTI_GPU_PLAN.md) records the distributed execution and checkpoint design, completed tasks, and validation results.
-Before the first multi-GPU pretraining run on a server, follow the [server validation handoff](H100_SERVER_HANDOFF.md).
 
 ## Requirements
 

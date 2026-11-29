@@ -14,7 +14,6 @@ Run commands from the repository root unless a guide says otherwise.
 ## H100 training
 
 - [Pretraining on 1, 2, or 4 H100 GPUs with the supplied files](h100-training/H100_RLM.md)
-- [Server-agent handoff: GPU allocation and checks before pretraining](h100-training/H100_SERVER_HANDOFF.md)
 - [H100 GPU selection implementation plan](h100-training/H100_MULTI_GPU_PLAN.md)
 
 ## RLM architecture
@@ -30,7 +29,6 @@ Run commands from the repository root unless a guide says otherwise.
 
 - [RLM training settings: episodes, token budgets, CLI options, and runtime environment](RLM_TRAINING_SETTINGS.md)
 - [RLM model profiles: required explicit selection, fields, and checkpoint copies](../model_profiles/README.md)
-- [JSONC model profile implementation plan](MODEL_PROFILES_PLAN.md)
 - [Plot NanoChat and RLM training curves](../.agents/skills/plot-nanochat-training/SKILL.md), a project-local skill with optional original NanoChat comparisons.
 - [Project storage](PROJECT_STORAGE.md)
 - [Development log](LOG.md)

@@ -8,6 +8,7 @@ Example tasks: MMLU, ARC-Easy, ARC-Challenge, GSM8K, HumanEval, SmolTalk.
 import os
 import json
 import random
+import tempfile
 import urllib.request
 
 import numpy as np
@@ -42,6 +43,61 @@ class HubDataset:
         return row
 
 
+def _read_manifest(manifest_path):
+    """Read and validate the cached shard manifest, returning None if missing or malformed."""
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            filenames = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(filenames, list) or not all(isinstance(name, str) for name in filenames):
+        return None
+    return filenames
+
+
+def _download_dataset_shards(repo_id, subset, split, shards_dir):
+    """Download and close every dataset shard into shards_dir and return their filenames."""
+    listing_url = f"https://huggingface.co/api/datasets/{repo_id}/parquet/{subset}/{split}"
+    with urllib.request.urlopen(listing_url) as response:
+        shard_urls = json.loads(response.read())
+    filenames = []
+    for shard_index, shard_url in enumerate(shard_urls):
+        filename = f"{shard_index:05d}.parquet"
+        print(f"Downloading {shard_url} ...")
+        with urllib.request.urlopen(shard_url) as response:
+            content = response.read()
+        with open(os.path.join(shards_dir, filename), "wb") as f:
+            f.write(content)
+            f.flush()
+        filenames.append(filename)
+    return filenames
+
+
+def _write_manifest_atomically(shards_dir, manifest_path, filenames):
+    """Write the shard manifest to a sibling temp file and publish it with os.replace."""
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=shards_dir,
+            prefix="manifest.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump(filenames, f)
+            f.flush()
+        os.replace(tmp_path, manifest_path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+        raise
+
+
 def load_hub_dataset(repo_id, subset="default", split="train"):
     """
     Minimal stand-in for HuggingFace datasets.load_dataset(repo_id, subset, split=split).
@@ -52,30 +108,18 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
     base_dir = get_datasets_dir()
     slug = repo_id.replace("/", "--")
     shards_dir = os.path.join(base_dir, "task_data", slug, subset, split)
-    # the manifest is written last, so its existence means the download completed
+    # the manifest is published atomically last, so a valid manifest means all shards completed
     manifest_path = os.path.join(shards_dir, "manifest.json")
-    if not os.path.exists(manifest_path):
+    filenames = _read_manifest(manifest_path)
+    if filenames is None:
         os.makedirs(shards_dir, exist_ok=True)
         with FileLock(manifest_path + ".lock"):
             # only a single rank acquires the lock and downloads, the others block
             # here and then skip the download because they recheck the manifest
-            if not os.path.exists(manifest_path):
-                listing_url = f"https://huggingface.co/api/datasets/{repo_id}/parquet/{subset}/{split}"
-                with urllib.request.urlopen(listing_url) as response:
-                    shard_urls = json.loads(response.read())
-                filenames = []
-                for shard_index, shard_url in enumerate(shard_urls):
-                    filename = f"{shard_index:05d}.parquet"
-                    print(f"Downloading {shard_url} ...")
-                    with urllib.request.urlopen(shard_url) as response:
-                        content = response.read()
-                    with open(os.path.join(shards_dir, filename), "wb") as f:
-                        f.write(content)
-                    filenames.append(filename)
-                with open(manifest_path, "w") as f:
-                    json.dump(filenames, f)
-    with open(manifest_path, "r") as f:
-        filenames = json.load(f)
+            filenames = _read_manifest(manifest_path)
+            if filenames is None:
+                filenames = _download_dataset_shards(repo_id, subset, split, shards_dir)
+                _write_manifest_atomically(shards_dir, manifest_path, filenames)
     shard_paths = [os.path.join(shards_dir, filename) for filename in filenames]
     tables = [pq.read_table(path) for path in shard_paths]
     table = pa.concat_tables(tables)

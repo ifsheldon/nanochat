@@ -11,7 +11,6 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 import logging
-import math
 import os
 from pathlib import Path
 
@@ -116,11 +115,10 @@ def run(args):
         raise ValueError(f"total batch {args.total_batch_size} must equal {pattern_positions} text positions in one episode-mix pattern")
     accumulation = sum(shape.microbatches for shape in args.episode_mix)
 
-    # Match pretraining's batch-scaled learning rates; pretraining decays weight decay to zero.
-    batch_scale = math.sqrt(args.total_batch_size / 524_288)
+    # Match scripts/chat_sft.py unscaled base LRs; pretraining decays weight decay to zero.
     optimizer = model.setup_optimizer(
-        embedding_lr=args.embedding_lr * batch_scale, unembedding_lr=args.unembedding_lr * batch_scale,
-        matrix_lr=args.matrix_lr * batch_scale, scalar_lr=args.scalar_lr * batch_scale, weight_decay=0.0,
+        embedding_lr=args.embedding_lr, unembedding_lr=args.unembedding_lr,
+        matrix_lr=args.matrix_lr, scalar_lr=args.scalar_lr, weight_decay=0.0,
     )
     base_lrs = [group["lr"] for group in optimizer.param_groups]
     optimizer_source = None

@@ -154,6 +154,31 @@ def test_budget_must_equal_one_complete_pattern(local_pretraining, tmp_path, ove
     assert not (args.output_dir / "run.json").exists()
 
 
+def test_sft_uses_unscaled_base_lrs_matching_chat_sft(local_pretraining, tmp_path, monkeypatch):
+    model, _, _ = local_pretraining
+    recorded = {}
+    orig_setup = model.setup_optimizer
+
+    def spy_setup(**kwargs):
+        recorded["setup_kwargs"] = kwargs
+        opt = orig_setup(**kwargs)
+        recorded["optimizer"] = opt
+        return opt
+
+    monkeypatch.setattr(model, "setup_optimizer", spy_setup)
+    args = local_args(tmp_path, "global-token")
+    rlm_sft.run(args)
+    assert recorded["setup_kwargs"] == {
+        "embedding_lr": 0.2,
+        "unembedding_lr": 0.004,
+        "matrix_lr": 0.02,
+        "scalar_lr": 0.5,
+        "weight_decay": 0.0,
+    }
+    matrix_groups = [g for g in recorded["optimizer"].param_groups if g["kind"] == "muon"]
+    assert all(g["initial_lr"] == pytest.approx(0.02 * 0.8) for g in matrix_groups)
+
+
 @pytest.mark.parametrize("mode", ["global-token", "group-token", "microbatch"])
 def test_one_update_logs_selected_objective_and_checkpoint_contract(local_pretraining, tmp_path, mode):
     from nanochat.rlm_sft import sft_episode_loss

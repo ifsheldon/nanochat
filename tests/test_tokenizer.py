@@ -148,3 +148,21 @@ def test_render_for_completion(tokenizer):
     # the assistant response itself must not be present
     stripped = tokenizer.encode("this gets stripped")
     assert not any(ids[i:i + len(stripped)] == stripped for i in range(len(ids)))
+
+
+def test_render_for_completion_long_prompt_and_explicit_cap(tokenizer):
+    conversation = {"messages": [
+        {"role": "user", "content": "hello " * 3000},
+        {"role": "assistant", "content": "this gets stripped"},
+    ]}
+    ids = tokenizer.render_for_completion(conversation)
+    assert len(ids) > 2049
+    assert ids[-2] == tokenizer.encode_special("<|user_end|>")
+    assert ids[-1] == tokenizer.encode_special("<|assistant_start|>")
+    stripped = tokenizer.encode("this gets stripped")
+    assert not any(ids[i:i + len(stripped)] == stripped for i in range(len(ids)))
+
+    capped_ids = tokenizer.render_for_completion(conversation, max_tokens=32)
+    assert len(capped_ids) == 33
+    assert capped_ids[:-1] == ids[:32]
+    assert capped_ids[-1] == tokenizer.encode_special("<|assistant_start|>")

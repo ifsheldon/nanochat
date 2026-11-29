@@ -294,7 +294,24 @@ class Engine:
     @torch.inference_mode()
     def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, seed=42):
         """Same as generate, but does single prefill and then clones the KV cache."""
-        assert isinstance(tokens, list) and isinstance(tokens[0], int), "expecting list of ints"
+        assert isinstance(tokens, list) and len(tokens) > 0 and isinstance(tokens[0], int), "expecting list of ints"
+        if max_tokens is not None and max_tokens < 0:
+            raise ValueError(f"max_tokens must be non-negative, got {max_tokens}")
+        if max_tokens == 0:
+            return
+
+        cos = getattr(self.model, "cos", None)
+        rotary_limit = cos.size(1) if cos is not None else getattr(self.model, "rotary_seq_len", None)
+        prompt_len = len(tokens)
+        if rotary_limit is not None and prompt_len > rotary_limit:
+            raise ValueError(f"Prompt length ({prompt_len}) exceeds rotary capacity ({rotary_limit})")
+
+        if rotary_limit is not None:
+            remaining_capacity = rotary_limit - prompt_len + 1
+            effective_max = min(max_tokens, remaining_capacity) if max_tokens is not None else remaining_capacity
+        else:
+            effective_max = max_tokens
+
         device = self.model.get_device()
         # Allocate the KV cache in the compute dtype so it matches what the forward pass emits
         dtype = COMPUTE_DTYPE
@@ -315,7 +332,7 @@ class Engine:
         kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": m.n_embd // m.n_head, "num_layers": m.n_layer}
         kv_cache_prefill = KVCache(
             batch_size=1,
-            seq_len=len(tokens),
+            seq_len=prompt_len,
             device=device,
             dtype=dtype,
             **kv_model_kwargs,
@@ -325,7 +342,12 @@ class Engine:
         logits = logits[:, -1, :].expand(num_samples, -1)  # (num_samples, vocab_size)
 
         # 2) Replicate the KV cache for each sample/row
-        kv_length_hint = (len(tokens) + max_tokens) if max_tokens is not None else self.model.config.sequence_len
+        if max_tokens is not None:
+            kv_length_hint = prompt_len + effective_max - 1
+        else:
+            kv_length_hint = max(prompt_len, m.sequence_len)
+            if rotary_limit is not None:
+                kv_length_hint = min(kv_length_hint, rotary_limit)
         kv_cache_decode = KVCache(
             batch_size=num_samples,
             seq_len=kv_length_hint,
@@ -342,8 +364,8 @@ class Engine:
         # 4) Main generation loop
         num_generated = 0
         while True:
-            # Stop condition: we've reached max tokens
-            if max_tokens is not None and num_generated >= max_tokens:
+            # Stop condition: we've reached max tokens / remaining capacity
+            if effective_max is not None and num_generated >= effective_max:
                 break
             # Stop condition: all rows are completed
             if all(state.completed for state in row_states):
@@ -357,15 +379,19 @@ class Engine:
             token_column = [] # contains the next token id along each row
             token_masks = [] # contains the mask (was it sampled (1) or forced (0)?) along each row
             for i, state in enumerate(row_states):
+                if state.completed:
+                    token_masks.append(0)
+                    token_column.append(bos)
+                    continue
                 # Select the next token in this row
                 is_forced = len(state.forced_tokens) > 0 # are there tokens waiting to be forced in deque?
                 token_masks.append(0 if is_forced else 1) # mask is 0 if forced, 1 if sampled
                 next_token = state.forced_tokens.popleft() if is_forced else sampled_tokens[i]
                 token_column.append(next_token)
-                # Update the state of this row to include the next token
                 # On <|assistant_end|> or <|bos|>, mark the row as completed
                 if next_token == assistant_end or next_token == bos:
                     state.completed = True
+                    continue
                 # Handle tool logic
                 if next_token == python_start:
                     state.in_python_block = True
@@ -387,6 +413,26 @@ class Engine:
             # Yield the token column
             yield token_column, token_masks
             num_generated += 1
+
+            # Stop before running another forward once budget/capacity or all lanes finish
+            if effective_max is not None and num_generated >= effective_max:
+                break
+            if all(state.completed for state in row_states):
+                break
+
+            if kv_cache_decode.get_pos() >= kv_cache_decode.max_seq_len:
+                new_seq_len = max(kv_cache_decode.max_seq_len * 2, kv_cache_decode.get_pos() + 1)
+                if rotary_limit is not None:
+                    new_seq_len = min(new_seq_len, rotary_limit)
+                grown_cache = KVCache(
+                    batch_size=num_samples,
+                    seq_len=new_seq_len,
+                    device=device,
+                    dtype=dtype,
+                    **kv_model_kwargs,
+                )
+                grown_cache.prefill(kv_cache_decode)
+                kv_cache_decode = grown_cache
 
             # Prepare logits for next iteration
             ids = torch.tensor(token_column, dtype=torch.long, device=device).unsqueeze(1)

@@ -438,6 +438,274 @@ def test_row_state_omits_current_tokens():
     assert not hasattr(state, "current_tokens")
 
 
+# -----------------------------------------------------------------------------
+# Finding #27: Base GPT smear, KV bounds, and Engine generation bounds
+
+
+def _tiny_active_gpt(*, sequence_len=8):
+    torch.manual_seed(11)
+    cfg = GPTConfig(
+        sequence_len=sequence_len,
+        vocab_size=32,
+        n_layer=2,
+        n_head=2,
+        n_kv_head=2,
+        n_embd=32,
+        window_pattern="L",
+    )
+    model = GPT(cfg)
+    model.init_weights()
+    with torch.no_grad():
+        model.smear_lambda.fill_(0.4)
+        model.smear_gate.weight.normal_(std=0.25)
+        model.backout_lambda.fill_(0.2)
+        for block in model.transformer.h:
+            block.attn.c_proj.weight.normal_(std=0.05)
+            block.mlp.c_proj.weight.normal_(std=0.05)
+            if block.attn.ve_gate is not None:
+                block.attn.ve_gate.weight.normal_(std=0.2)
+    return model.eval()
+
+
+def test_gpt_cached_smear_parity_and_1token_grad_guard():
+    model = _tiny_active_gpt(sequence_len=8)
+    ids = torch.tensor([[3, 7, 11, 15]], dtype=torch.long)
+
+    with torch.inference_mode():
+        full_logits = model.forward(ids)
+
+        # 2 + 2 cached append
+        cache_2_2 = KVCache(
+            batch_size=1, num_heads=2, seq_len=8, head_dim=16,
+            num_layers=2, device="cpu", dtype=model.cos.dtype,
+        )
+        logits_a = model.forward(ids[:, :2], kv_cache=cache_2_2)
+        logits_b = model.forward(ids[:, 2:], kv_cache=cache_2_2)
+        torch.testing.assert_close(torch.cat([logits_a, logits_b], dim=1), full_logits, atol=1e-5, rtol=1e-5)
+
+        # 1 + 1 + 1 + 1 cached appends
+        cache_1x4 = KVCache(
+            batch_size=1, num_heads=2, seq_len=8, head_dim=16,
+            num_layers=2, device="cpu", dtype=model.cos.dtype,
+        )
+        step_logits = [model.forward(ids[:, i:i + 1], kv_cache=cache_1x4) for i in range(4)]
+        torch.testing.assert_close(torch.cat(step_logits, dim=1), full_logits, atol=1e-5, rtol=1e-5)
+
+        # 1-token uncached GPT.generate succeeds under inference mode
+        gen = list(model.generate([5], max_tokens=2, temperature=0.0))
+        assert len(gen) == 2
+
+    # 1-token uncached forward with gradients enabled still raises AssertionError
+    model.train()
+    with torch.enable_grad():
+        with pytest.raises(AssertionError, match="T > 1"):
+            model.forward(torch.tensor([[5]], dtype=torch.long))
+
+
+def test_gpt_cache_and_rotary_overflow_leaves_cache_intact():
+    model = _tiny_active_gpt(sequence_len=4)
+    # rotary_seq_len is 40; test both KV capacity overflow and rotary overflow
+    cache = KVCache(
+        batch_size=1, num_heads=2, seq_len=4, head_dim=16,
+        num_layers=2, device="cpu", dtype=model.cos.dtype,
+    )
+    with torch.inference_mode():
+        model.forward(torch.tensor([[1, 2]], dtype=torch.long), kv_cache=cache)
+        pos_before = cache.get_pos()
+        prev_emb_before = cache.prev_embedding.clone()
+        k_before = cache.k_cache.clone()
+        v_before = cache.v_cache.clone()
+
+        # Exceeds KV cache capacity (2 + 3 > 4)
+        with pytest.raises(AssertionError, match="KV cache capacity"):
+            model.forward(torch.tensor([[3, 4, 5]], dtype=torch.long), kv_cache=cache)
+        assert cache.get_pos() == pos_before
+        torch.testing.assert_close(cache.prev_embedding, prev_emb_before)
+        torch.testing.assert_close(cache.k_cache, k_before)
+        torch.testing.assert_close(cache.v_cache, v_before)
+
+        # Exceeds rotary capacity (2 + 39 > 40)
+        large_cache = KVCache(
+            batch_size=1, num_heads=2, seq_len=64, head_dim=16,
+            num_layers=2, device="cpu", dtype=model.cos.dtype,
+        )
+        model.forward(torch.tensor([[1, 2]], dtype=torch.long), kv_cache=large_cache)
+        l_pos_before = large_cache.get_pos()
+        l_prev_before = large_cache.prev_embedding.clone()
+        l_k_before = large_cache.k_cache.clone()
+        with pytest.raises(AssertionError, match="rotary embeddings cache"):
+            model.forward(torch.ones((1, 39), dtype=torch.long), kv_cache=large_cache)
+        assert large_cache.get_pos() == l_pos_before
+        torch.testing.assert_close(large_cache.prev_embedding, l_prev_before)
+        torch.testing.assert_close(large_cache.k_cache, l_k_before)
+
+
+def test_engine_generation_bounds_and_rotary_limits():
+    class CountingGPT(GPT):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.forward_calls = 0
+            self.max_cache_seen = 0
+
+        def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
+            self.forward_calls += 1
+            if kv_cache is not None:
+                self.max_cache_seen = max(self.max_cache_seen, kv_cache.max_seq_len)
+            return super().forward(idx, targets=targets, kv_cache=kv_cache, loss_reduction=loss_reduction)
+
+    class TinyTokenizer:
+        def __init__(self):
+            self._special = {
+                "<|python_start|>": 26,
+                "<|python_end|>": 27,
+                "<|output_start|>": 28,
+                "<|output_end|>": 29,
+                "<|assistant_end|>": 30,
+                "<|bos|>": 31,
+            }
+
+        def encode_special(self, s):
+            return self._special[s]
+
+        def get_bos_token_id(self):
+            return 31
+
+        def encode(self, s, prepend=None):
+            return [ord(c) % 25 for c in s]
+
+        def decode(self, ids):
+            return "".join(str(i) for i in ids)
+
+    torch.manual_seed(3)
+    cfg = GPTConfig(sequence_len=4, vocab_size=32, n_layer=2, n_head=2, n_kv_head=2, n_embd=32, window_pattern="L")
+    model = CountingGPT(cfg)
+    model.init_weights()
+    # Keep special tokens (26..31) unpreferred so greedy decoding won't terminate early unless configured
+    with torch.no_grad():
+        model.lm_head.weight[:26].normal_(std=1.0)
+        model.lm_head.weight[26:].fill_(-5.0)
+    model.eval()
+    tok = TinyTokenizer()
+    engine = Engine(model, tok)
+    rotary_limit = model.cos.size(1)  # 40
+
+    # 0 requested outputs: 0 forwards
+    model.forward_calls = 0
+    assert list(engine.generate([1, 2, 3], max_tokens=0, temperature=0.0)) == []
+    assert model.forward_calls == 0
+
+    # 1 requested output: 1 forward (prefill only), max cache positions == P
+    model.forward_calls = 0
+    model.max_cache_seen = 0
+    out_one = list(engine.generate([1, 2, 3], max_tokens=1, temperature=0.0))
+    assert len(out_one) == 1
+    assert model.forward_calls == 1
+    assert model.max_cache_seen == 3
+
+    # Prompt beyond training window (P = 7 > sequence_len = 4) with max_tokens=None grows decode cache cleanly
+    model.forward_calls = 0
+    model.max_cache_seen = 0
+    out_beyond = list(engine.generate([1, 2, 3, 4, 5, 6, 7], max_tokens=None, temperature=0.0))
+    assert len(out_beyond) == rotary_limit - 7 + 1
+    assert model.forward_calls == len(out_beyond)
+    assert model.max_cache_seen == rotary_limit
+
+    # Prompt near rotary limit with max_tokens=256 hitting remaining capacity (3 tokens)
+    model.forward_calls = 0
+    model.max_cache_seen = 0
+    near_prompt = [1] * (rotary_limit - 2)
+    out_near = list(engine.generate(near_prompt, max_tokens=256, temperature=0.0))
+    assert len(out_near) == 3
+    assert model.forward_calls == 3
+    assert model.max_cache_seen == rotary_limit
+
+    # Prompt near rotary limit with max_tokens=256 hitting early EOS
+    with torch.no_grad():
+        saved_head = model.lm_head.weight.clone()
+        model.lm_head.weight[30].fill_(20.0)
+    try:
+        model.forward_calls = 0
+        out_eos = list(engine.generate(near_prompt, max_tokens=256, temperature=0.0))
+        assert len(out_eos) == 1 and out_eos[0][0] == [30]
+        assert model.forward_calls == 1
+    finally:
+        with torch.no_grad():
+            model.lm_head.weight.copy_(saved_head)
+
+    # Exact rotary-limit prompt yields 1 token with 1 forward
+    model.forward_calls = 0
+    model.max_cache_seen = 0
+    exact_prompt = [1] * rotary_limit
+    out_exact = list(engine.generate(exact_prompt, max_tokens=256, temperature=0.0))
+    assert len(out_exact) == 1
+    assert model.forward_calls == 1
+    assert model.max_cache_seen == rotary_limit
+
+    # Rejected prompt overflow (> rotary_limit) before prefill
+    model.forward_calls = 0
+    with pytest.raises(ValueError, match="rotary capacity"):
+        list(engine.generate([1] * (rotary_limit + 1), max_tokens=5, temperature=0.0))
+    assert model.forward_calls == 0
+
+
+def test_engine_finished_lane_emits_masked_placeholder_and_skips_tools(monkeypatch):
+    import nanochat.engine as engine_mod
+    tokenizer = ByteTokenizer()
+    py_start = tokenizer.encode_special("<|python_start|>")
+    py_end = tokenizer.encode_special("<|python_end|>")
+    end_tok = tokenizer.encode_special("<|assistant_end|>")
+    bos = tokenizer.get_bos_token_id()
+
+    # Lane 0 opens python block, then finishes with assistant_end at step 2.
+    # On step 3, logits still point to py_end, which MUST be ignored for finished lane 0!
+    lane0_tokens = [py_start, ord("6"), end_tok, py_end, ord("x")]
+    lane1_tokens = [ord("a"), ord("b"), ord("c"), end_tok, ord("y")]
+
+    class TwoLaneModel:
+        def __init__(self):
+            self.config = MockConfig()
+            self._device = torch.device("cpu")
+            self.forward_calls = 0
+            self.step = 0
+
+        def get_device(self):
+            return self._device
+
+        def forward(self, ids, kv_cache=None):
+            B, T = ids.shape
+            self.forward_calls += 1
+            if kv_cache is not None:
+                kv_cache.advance(T)
+            logits = torch.full((B, T, 262), -20.0)
+            idx = min(self.step, len(lane0_tokens) - 1)
+            if B == 1:
+                logits[0, -1, lane0_tokens[idx]] = 20.0
+            else:
+                logits[0, -1, lane0_tokens[idx]] = 20.0
+                logits[1, -1, lane1_tokens[idx]] = 20.0
+            self.step += 1
+            return logits
+
+    calc_calls = []
+    monkeypatch.setattr(engine_mod, "use_calculator", lambda expr: calc_calls.append(expr) or "99")
+
+    model = TwoLaneModel()
+    engine = Engine(model, tokenizer)
+    columns = []
+    masks = []
+    for col, mask_col in engine.generate([bos, ord("h")], num_samples=2, max_tokens=10, temperature=0.0):
+        columns.append(col)
+        masks.append(mask_col)
+
+    # Stopped right after lane 1 finished at step 4 (4 forwards total: 1 prefill + 3 decode)
+    assert model.forward_calls == 4
+    assert len(columns) == 4
+    # Step 3 (index 3): lane 0 was already completed -> masked bos placeholder, no calculator call
+    assert columns[3] == [bos, end_tok]
+    assert masks[3] == [0, 1]
+    assert calc_calls == []
+
+
 def test_use_calculator_preserves_triple_quoted_strings():
     assert use_calculator("'''don't 1,000'''.count(',')") == "1"
     assert use_calculator('"""a "quote" 1,000""".count(",")') == "1"

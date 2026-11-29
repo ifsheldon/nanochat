@@ -436,14 +436,23 @@ def recover_numbered_checkpoint(checkpoint_dir: Path) -> int | None:
             os.close(directory_fd)
 
 
+def _journal_matches_attempt(directory_fd, directory, token):
+    """Return True if the directory journal names this attempt or cannot be verified."""
+    try:
+        plan, _ = _Publication.read(directory_fd, directory)
+    except Exception:
+        return True
+    return plan is not None and plan.token == token
+
+
 def save_numbered_checkpoint(checkpoint_dir: Path, step: int, model_data, optimizer_data, metadata):
     """Durably publish one complete numbered set without retiring older sets.
 
     Tensor and metadata files are fully staged and synced before recording a
     durable publication journal. If publication fails, a subsequent call or
     explicit recovery finishes the exact staged update before writing a new one.
-    Failure before journal publication leaves only hidden staging files, which
-    the next save safely removes. The caller must hold the run directory lock.
+    Failure before journal publication removes only this attempt's staging files.
+    The caller must hold the run directory lock.
     """
     if type(step) is not int or step < 0:
         raise NumberedCheckpointError("Checkpoint step must be a nonnegative integer")
@@ -455,6 +464,9 @@ def save_numbered_checkpoint(checkpoint_dir: Path, step: int, model_data, optimi
     if recovered == step:
         return step
     directory_fd = None
+    token = None
+    created_staging = []
+    completed = False
     try:
         import torch
         from nanochat.checkpoint_manager import _tensor_bytes
@@ -480,6 +492,7 @@ def save_numbered_checkpoint(checkpoint_dir: Path, step: int, model_data, optimi
             kind = path.name.split("_", 1)[0]
             staging = checkpoint_dir / f".numbered.{token}.{kind}.tmp"
             descriptor = os.open(staging.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+            created_staging.append(staging)
             with os.fdopen(descriptor, "wb") as stream:
                 if kind == "meta":
                     stream.write(json.dumps(value, allow_nan=False).encode("utf-8"))
@@ -491,9 +504,23 @@ def save_numbered_checkpoint(checkpoint_dir: Path, step: int, model_data, optimi
             files.append(_CheckpointFile(path, staged.size, staged.identity))
         plan = _Publication(token, _Checkpoint(step, tuple(files)))
         journal = plan.publish_journal(directory_fd, checkpoint_dir)
-        return plan.finish(directory_fd, checkpoint_dir, journal)
+        published_step = plan.finish(directory_fd, checkpoint_dir, journal)
+        completed = True
+        return published_step
     except Exception as exc:
         raise NumberedCheckpointError(f"Numbered checkpoint {step} could not be published: {exc}") from exc
     finally:
         if directory_fd is not None:
-            os.close(directory_fd)
+            try:
+                if not completed and token is not None and created_staging and not _journal_matches_attempt(
+                    directory_fd, checkpoint_dir, token,
+                ):
+                    for staging in created_staging:
+                        try:
+                            if _CheckpointFile.inspect(directory_fd, staging, missing_ok=True, nonempty=False) is not None:
+                                os.unlink(staging.name, dir_fd=directory_fd)
+                        except (OSError, CheckpointRetentionError):
+                            pass
+            finally:
+                os.close(directory_fd)
+

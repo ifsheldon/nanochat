@@ -450,10 +450,34 @@ def test_failed_tensor_staging_leaves_no_numbered_partial_and_next_save_proceeds
         with pytest.raises(NumberedCheckpointError, match="simulated tensor staging failure"):
             durable_publish(directory, 2)
     assert recover_numbered_checkpoint(directory) is None
-    assert {name: data for name, data in snapshot(directory).items() if not name.startswith(".")} == older
+    assert snapshot(directory) == older
     durable_publish(directory, 3)
     assert not any(path.name.startswith(".") for path in directory.iterdir())
     assert prune_checkpoints(directory, 1, 3).deleted_steps == (1,)
+
+
+def test_post_journal_rename_failure_retains_staging_for_recovery(tmp_path, monkeypatch):
+    directory = tmp_path / "checkpoints"
+    durable_publish(directory, 1)
+    original_fsync = os.fsync
+    saw_journal = False
+
+    def fail_post_journal_dir_sync(descriptor):
+        nonlocal saw_journal
+        if (directory / ".numbered-publication.json").exists() and stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            saw_journal = True
+            raise OSError("simulated post-journal directory fsync failure")
+        return original_fsync(descriptor)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(os, "fsync", fail_post_journal_dir_sync)
+        with pytest.raises(NumberedCheckpointError, match="post-journal directory fsync failure"):
+            durable_publish(directory, 2)
+    assert saw_journal
+    assert (directory / ".numbered-publication.json").is_file()
+    assert len(list(directory.glob(".numbered.*.tmp"))) == 3
+    assert recover_numbered_checkpoint(directory) == 2
+    assert checkpoint_is_complete(directory, 2, load_optimizer=True)
 
 
 def test_numbered_publication_is_durable_before_old_checkpoint_deletion(tmp_path, monkeypatch):

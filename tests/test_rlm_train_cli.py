@@ -33,7 +33,7 @@ class TinyTokenizer:
         return 0
 
 
-def stochastic_loader(tokenizer, batch_size, sequence_length, *, split, device, resume_state_dict):
+def stochastic_loader(tokenizer, batch_size, sequence_length, *, split, device, resume_state_dict, inventory_matches=False):
     """Global RNG makes exact continuation depend on restoring the saved state."""
     assert split == "train" and device == "cpu"
     consumed = 0 if resume_state_dict is None else resume_state_dict["consumed"]
@@ -673,12 +673,10 @@ def test_resume_after_provenance_and_checkpoint_policy_changes_preserves_trainin
     origin_record = (output_dir / "run.json").read_bytes()
     original_metadata = latest.metadata()
 
-    # Only the serialized identities change; the fixture tokenizer and loader
-    # still produce the same tokens, so resumed training must match exactly.
+    # Source, dataset inventory, runtime version, and checkpoint policy changes
+    # resume cleanly when the tokenizer and model architecture still match.
     monkeypatch.setattr(training_module, "source_manifest", lambda root: new_source)
     monkeypatch.setattr(rlm_train, "dataset_inventory", lambda: {"sha256": "new-data", "files": []})
-    tokenizer_path = tmp_path / "cache" / "tokenizer" / "tokenizer.pkl"
-    tokenizer_path.write_bytes(b"equivalent tokenizer serialization")
     monkeypatch.setattr(rlm_train, "version", lambda name: "new-runtime-version")
     policy = ("--keep-checkpoints", "1", "--checkpoint-mode", "sync")
     reference_dir = tmp_path / "reference"
@@ -698,17 +696,69 @@ def test_resume_after_provenance_and_checkpoint_policy_changes_preserves_trainin
     assert (output_dir / "run.json").read_bytes() == origin_record
 
     resumed = run_attempt(arguments(
-        monkeypatch, output_dir, *policy, "--resume-latest",
+        monkeypatch, output_dir, *policy, "--resume-latest", "--activation-checkpointing",
     ), "finish")
     actual_model, actual_optimizer, actual_metadata = latest.load(torch.device("cpu"))
     assert_state_equal(actual_model, expected_model)
     assert_state_equal(actual_optimizer, expected_optimizer)
     assert actual_metadata["rng_state"] == expected_metadata["rng_state"]
     assert actual_metadata["dataloader_state_dict"] == {"consumed": 4}
-    assert actual_metadata["run_contract"] == expected_metadata["run_contract"]
+    assert actual_metadata["model_config"]["activation_checkpointing"] is True
     assert (output_dir / "run.json").read_bytes() == origin_record
     result = json.loads((resumed / "result.json").read_text())
     assert result["status"] == "completed" and result["attempt_updates"] == 1
+
+
+@pytest.mark.parametrize("resume_flag", ["--resume-latest", "--resume-from-step"])
+def test_resume_rejects_mismatched_tokenizer_and_missing_sidecar_architecture_changes(
+    training_environment, tmp_path, monkeypatch, resume_flag,
+):
+    output_dir = tmp_path / "strict-resume"
+    run_attempt(arguments(
+        monkeypatch, output_dir, "--save-every", "1", "--stop-after-step", "2",
+    ), "original")
+    ckpt_dir = output_dir / "checkpoints"
+    sidecar = ckpt_dir / "model-profile.jsonc"
+    assert sidecar.is_file()
+    resume = (resume_flag,) if resume_flag == "--resume-latest" else (resume_flag, "2")
+
+    def snapshot_ckpt():
+        return {p.name: p.read_bytes() for p in sorted(ckpt_dir.iterdir()) if p.is_file()}
+
+    # 1) Tokenizer mismatch (different bytes, same vocab size) fails before touching files.
+    tokenizer_path = tmp_path / "cache" / "tokenizer" / "tokenizer.pkl"
+    saved_tok = tokenizer_path.read_bytes()
+    before = snapshot_ckpt()
+    tokenizer_path.write_bytes(b"different tokenizer with same vocab size")
+    with pytest.raises(ValueError, match="tokenizer"):
+        run_attempt(arguments(monkeypatch, output_dir, *resume), "bad-tokenizer")
+    assert snapshot_ckpt() == before
+    tokenizer_path.write_bytes(saved_tok)
+
+    # 2) Remove model-profile.jsonc sidecar (pre-profile checkpoint) and change memory_tokens / text_length / sequence_len.
+    sidecar.unlink()
+    before_no_sidecar = snapshot_ckpt()
+    for bad_field, bad_value in (("memory_tokens", 3), ("text_length", 8)):
+        bad_profile = tmp_path / f"bad-{bad_field}.jsonc"
+        bad_profile.write_text(json.dumps({
+            "n_layer": 2, "n_embd": 32, "n_head": 2, "n_kv_head": 2,
+            "text_length": 4, "memory_tokens": 2, "eom_tokens": 1,
+            bad_field: bad_value,
+        }))
+        monkeypatch.setattr(rlm_module, "RecurrentGPT", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("model must not allocate")))
+        argv = [
+            "rlm_train", "--output-dir", str(output_dir), "--mode", "train",
+            "--device-type", "cpu", "--cycles", "2", "--device-batch-size", "2",
+            "--total-batch-token-size", "32", "--num-iterations", "4", "--warmup-steps", "0",
+            "--no-compile", "--model-profile", str(bad_profile), *resume,
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+        attempt = output_dir / "attempts" / f"bad-{bad_field}"
+        attempt.mkdir(parents=True)
+        with pytest.raises(ValueError, match="model_config"):
+            rlm_train.run(rlm_train.parse_args(), attempt)
+        assert snapshot_ckpt() == before_no_sidecar
+        assert list(attempt.iterdir()) == []
 
 
 def test_resume_preserves_cumulative_counts_when_batch_and_cycles_change(training_environment, tmp_path, monkeypatch):

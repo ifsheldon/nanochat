@@ -152,6 +152,24 @@ def record_checkpoint_retention(checkpoint_dir, step, keep_last, attempt):
     logger.info("%s", json.dumps({"checkpoint_retention": retention}))
 
 
+def _validate_resume_contract(requested_config, tokenizer_sha256, metadata):
+    """Ensure resume requests the exact saved RLM architecture and tokenizer."""
+    saved_config = metadata.get("model_config")
+    if not isinstance(saved_config, dict):
+        raise ValueError("Resume checkpoint metadata is missing model_config")
+    requested = asdict(requested_config)
+    requested.pop("activation_checkpointing", None)
+    mismatches = []
+    for key, value in requested.items():
+        saved_value = saved_config.get("window_pattern", "L") if key == "window_pattern" else saved_config.get(key)
+        if saved_value != value:
+            mismatches.append(f"{key}: requested {value!r} != checkpoint {saved_value!r}")
+    if mismatches:
+        raise ValueError("Selected model profile differs from checkpoint model_config: " + "; ".join(mismatches))
+    if metadata.get("tokenizer_sha256") != tokenizer_sha256:
+        raise ValueError("RLM checkpoint tokenizer fingerprint does not match tokenizer.pkl")
+
+
 def run(args, attempt, runtime=None):
     import torch
     from nanochat.checkpoint_manager import checkpoint_is_complete
@@ -207,6 +225,9 @@ def run(args, attempt, runtime=None):
     config, accumulation, tokenizer_path, tokenizer_sha256, tokenizer = runtime.collective(
         prepare_inputs, "training inputs",
     )
+    model_config = profile.model_config(
+        vocab_size=tokenizer.get_vocab_size(), activation_checkpointing=args.activation_checkpointing,
+    )
     latest_checkpoint = LatestCheckpoint(checkpoint_dir) if args.mode == "train" else None
 
     def admit_checkpoint():
@@ -220,6 +241,12 @@ def run(args, attempt, runtime=None):
                 step = metadata["step"]
             else:
                 step = args.resume_from_step
+                meta_path = checkpoint_dir / f"meta_{step:06d}.json"
+                if meta_path.is_file() and not meta_path.is_symlink():
+                    pre_meta = json.loads(meta_path.read_text())
+                    if pre_meta.get("model_type") != "rlm" or pre_meta.get("step") != step:
+                        raise ValueError("Resume requires an RLM checkpoint at the requested completed update")
+                    _validate_resume_contract(model_config, tokenizer_sha256, pre_meta)
             try:
                 recover_numbered_checkpoint(checkpoint_dir)
             except Exception as exc:
@@ -232,6 +259,7 @@ def run(args, attempt, runtime=None):
                 metadata = json.loads((checkpoint_dir / f"meta_{step:06d}.json").read_text())
             if metadata.get("model_type") != "rlm" or metadata.get("step") != step:
                 raise ValueError("Resume requires an RLM checkpoint at the requested completed update")
+            _validate_resume_contract(model_config, tokenizer_sha256, metadata)
         return metadata, step
 
     metadata, step = runtime.primary(admit_checkpoint, "checkpoint admission")
@@ -273,9 +301,6 @@ def run(args, attempt, runtime=None):
         return initializer, initialization
 
     initializer, initialization = runtime.collective(prepare_initialization, "embedding initialization source")
-    model_config = profile.model_config(
-        vocab_size=tokenizer.get_vocab_size(), activation_checkpointing=args.activation_checkpointing,
-    )
 
     def inspect_provenance():
         source = source_manifest(Path(__file__).resolve().parents[1])

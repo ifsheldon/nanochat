@@ -210,10 +210,10 @@ uv run --no-sync python -m scripts.rlm_train \
 The explicit `--resume-from-step 10` option selects a numbered checkpoint and is mutually exclusive with `--resume-latest`.
 Only the newest published update across rolling and numbered checkpoints can be resumed; choosing an older step is rejected to protect newer published history.
 If a stop interrupted a numbered checkpoint save after the rolling checkpoint was published, latest resume repairs that exact numbered set from the rolling checkpoint and completes pending retention before training continues.
-Resume restores model, optimizer, RNG, and loader state without requiring recorded source, configuration, tokenizer, data, or runtime fingerprints to match the current invocation.
+Resume restores model, optimizer, RNG, and loader state; it requires a matching model architecture (checked against the checkpoint's saved `model_config` even when `model-profile.jsonc` is absent) and an exact `tokenizer_sha256` match, without requiring recorded source, execution settings (such as `--activation-checkpointing`), data, or runtime fingerprints to match the current invocation.
 The optimizer restores saved parameter-group settings, including base learning rates; changing CLI learning-rate options does not override those saved base rates.
 Source edits, including comment and documentation-reference changes, do not require a transition receipt or a separate approval step.
-Ordinary checkpoint loading still requires model tensors and optimizer state that the selected model can load.
+Ordinary checkpoint loading still requires matching model architecture, exact tokenizer digest, and model/optimizer state that the selected model can load.
 The old checkpoint and founding `run.json` remain unchanged; the new attempt and checkpoints record the current configuration and source provenance.
 Data identity records file metadata rather than rehashing the entire corpus.
 The best-fit loader retains approximate row-group resumption, so resumed training is not claimed to replay the exact uninterrupted token stream.

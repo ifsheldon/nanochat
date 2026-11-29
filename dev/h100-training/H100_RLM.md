@@ -157,8 +157,8 @@ At a different count, workers repartition data from the earliest saved row-group
 
 Pass the saved checkpoint profile shown above, or a source profile with the same seven field values.
 If the checkpoint predates saved profiles, supply a matching profile and the trainer will copy it on the next save.
-Resume does not require identical source files, a matching saved command line, or matching tokenizer and dataset hashes.
-Checkpoint state is loaded normally, so model tensors and optimizer state must still be loadable by the selected model.
+Resume requires matching architecture fields in the checkpoint's saved `model_config` (even when `model-profile.jsonc` is absent) and an exact `tokenizer_sha256` match; it does not require identical source files, identical execution settings (such as `--activation-checkpointing`), a matching saved command line, or matching dataset hashes.
+Checkpoint state is loaded normally, so architecture, exact tokenizer digest, model tensors, and optimizer state must match the selected model.
 
 If preparation or a probe failed, or production stopped before publishing a checkpoint, inspect the logs and structured results, fix the cause, and start with a new run name.
 Retain the failed run's files for diagnosis.

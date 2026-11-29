@@ -154,6 +154,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     cpu_targets = cpu_buffer[B * T:].view(B, T)
     inputs = gpu_buffer[:B * T].view(B, T)
     targets = gpu_buffer[B * T:].view(B, T)
+    copy_event = torch.cuda.Event() if use_cuda and torch.cuda.is_available() else None
+    copy_pending = False
 
     while True:
         for row_idx in range(B):
@@ -186,6 +188,11 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
                     pos += remaining
 
+        # Wait for the previous non-blocking HtoD transfer before overwriting the pinned staging buffer
+        if copy_pending:
+            copy_event.synchronize()
+            copy_pending = False
+
         # Copy to pinned CPU buffer, then single HtoD transfer
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
@@ -194,6 +201,10 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
         # Single HtoD copy into persistent GPU buffer and yield
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
+        if copy_event is not None:
+            copy_device = gpu_buffer.device if gpu_buffer.device.type == "cuda" else device
+            copy_event.record(torch.cuda.current_stream(copy_device))
+            copy_pending = True
         yield inputs, targets, state_dict
 
 def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):

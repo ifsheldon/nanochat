@@ -80,6 +80,98 @@ def test_dataloader_enables_pin_memory_for_cuda_device_variants(monkeypatch, dev
     assert pinned[1][0] is True
 
 
+def test_cuda_event_synchronizes_before_overwriting_pinned_cpu_buffer(monkeypatch):
+    events = []
+    created_events = []
+    orig_empty = torch.empty
+
+    class SpyEvent:
+        def __init__(self):
+            created_events.append(self)
+
+        def record(self, stream):
+            events.append(("record", stream))
+
+        def synchronize(self):
+            events.append(("synchronize",))
+
+    def spy_empty(*args, **kwargs):
+        safe_kwargs = dict(kwargs)
+        safe_kwargs["pin_memory"] = False
+        safe_kwargs["device"] = "cpu"
+        return orig_empty(*args, **safe_kwargs)
+
+    class TrackingTokenizer(TokenizedDocuments):
+        def encode(self, documents, prepend, num_threads):
+            events.append(("encode",))
+            return super().encode(documents, prepend, num_threads)
+
+    batches = itertools.repeat(([LONG], (0, 0, 1, 0)))
+    monkeypatch.setattr(dataloader, "_document_batches", lambda *args: batches)
+    monkeypatch.setattr(torch, "empty", spy_empty)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "Event", SpyEvent)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: f"stream:{dev}")
+
+    dev = torch.device("cuda", 0)
+    loader = dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        TrackingTokenizer(), 1, 8, "train", device=dev, buffer_size=1,
+    )
+    next(loader)
+    assert len(created_events) == 1
+    assert events == [("encode",), ("record", f"stream:{dev}")]
+
+    events.clear()
+    next(loader)
+    assert events == [("encode",), ("synchronize",), ("record", f"stream:{dev}")]
+
+    # CPU path never allocates or records CUDA events.
+    events.clear()
+    created_events.clear()
+    cpu_loader = dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        TrackingTokenizer(), 1, 8, "train", device="cpu", buffer_size=1,
+    )
+    next(cpu_loader)
+    next(cpu_loader)
+    assert created_events == []
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for async HtoD race test")
+@pytest.mark.parametrize("dev", ["cuda", torch.device("cuda", 0)])
+def test_cuda_async_copy_does_not_overwrite_in_flight_batches(monkeypatch, dev):
+    num_batches = 12
+    B, T = 16, 128
+
+    def make_batches():
+        for idx in itertools.count():
+            base = (idx % 10_000) * 100
+            yield [[base + j for j in range(1, 35)], [base + 50 + j for j in range(1, 35)]], (0, idx, 1, idx)
+
+    monkeypatch.setattr(dataloader, "_document_batches", lambda *args: make_batches())
+    ref_loader = dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        TokenizedDocuments(), B, T, "train", device="cpu", buffer_size=2,
+    )
+    expected = [(x.clone(), y.clone()) for x, y, _ in itertools.islice(ref_loader, num_batches)]
+
+    monkeypatch.setattr(dataloader, "_document_batches", lambda *args: make_batches())
+    cuda_loader = dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        TokenizedDocuments(), B, T, "train", device=dev, buffer_size=2,
+    )
+    a = torch.randn((1024, 1024), device=dev)
+    b = torch.randn((1024, 1024), device=dev)
+    actual = []
+    for _ in range(num_batches):
+        for _ in range(4):
+            a = torch.mm(a, b)
+        x, y, _ = next(cuda_loader)
+        actual.append((x.clone(), y.clone()))
+    torch.cuda.synchronize(dev)
+
+    for step, ((act_x, act_y), (exp_x, exp_y)) in enumerate(zip(actual, expected)):
+        assert torch.equal(act_x.cpu(), exp_x), f"inputs mismatch at batch {step}"
+        assert torch.equal(act_y.cpu(), exp_y), f"targets mismatch at batch {step}"
+
+
 def _write_shards(tmp_path, monkeypatch, train_shards, val_shard=None):
     root = tmp_path / "data"
     root.mkdir(exist_ok=True)

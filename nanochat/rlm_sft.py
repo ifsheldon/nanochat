@@ -1,6 +1,7 @@
 """Assistant-only supervised fine-tuning of recurrent latent memory episodes."""
 
 from collections import Counter
+import math
 import time
 
 import torch
@@ -55,7 +56,10 @@ def sft_episode_loss(forward_cycle, inputs, targets, text_length, cycles):
         memory = result.memory
     cycle_sums = torch.stack(sums)
     cycle_counts = torch.stack(counts)
-    return cycle_sums.sum() / cycle_counts.sum(), cycle_sums.detach(), cycle_counts
+    total_count = cycle_counts.sum()
+    if total_count.item() == 0:
+        raise ValueError("SFT microbatch has no supervised targets")
+    return cycle_sums.sum() / total_count, cycle_sums.detach(), cycle_counts
 
 
 def _episode_cycles(inputs, targets, text_length):
@@ -66,8 +70,40 @@ def _episode_cycles(inputs, targets, text_length):
     return inputs.size(1) // text_length
 
 
-def sft_update(model, forward_cycle, optimizer, loader, step, *, episode_mix, loss_config: SFTLossConfig):
-    """Stage one mix on CPU, then backpropagate one episode microbatch at a time."""
+def _stage_microbatch(inputs, targets, text_length):
+    cycles = _episode_cycles(inputs, targets, text_length)
+    inputs, targets = inputs.cpu(), targets.cpu()
+    count = int(targets.ne(-1).sum() + eom_supervision(targets, text_length, cycles).sum())
+    if count == 0:
+        raise ValueError("SFT microbatch has no supervised targets")
+    return inputs, targets, cycles, count
+
+
+def _group_metrics(cycle_sums, cycle_counts, group_targets):
+    groups = {}
+    for cycles in group_targets:
+        counts_list = [int(value) for value in cycle_counts[cycles].tolist()]
+        sums_list = [float(value) for value in cycle_sums[cycles].tolist()]
+        group_count = sum(counts_list)
+        if group_count == 0:
+            groups[str(cycles)] = {
+                "loss": None,
+                "supervised_targets": 0,
+                "cycle_losses": [None] * cycles,
+                "cycle_supervised_targets": [0] * cycles,
+            }
+        else:
+            groups[str(cycles)] = {
+                "loss": float(sum(sums_list) / group_count),
+                "supervised_targets": group_count,
+                "cycle_losses": [(loss_sum / count) if count > 0 else None for loss_sum, count in zip(sums_list, counts_list)],
+                "cycle_supervised_targets": counts_list,
+            }
+    return groups
+
+
+def sft_update(model, forward_cycle, optimizer, loader, step, *, episode_mix, loss_config: SFTLossConfig, planned_update=None):
+    """Stage one mix or planned update on CPU, then backpropagate one episode microbatch at a time."""
     text_length = model.config.text_length
     device = model.get_device()
     if not episode_mix:
@@ -77,71 +113,98 @@ def sft_update(model, forward_cycle, optimizer, loader, step, *, episode_mix, lo
     if max(shape.cycles for shape in episode_mix) < 2:
         raise ValueError("RLM SFT requires at least one multi-cycle episode (cycles >= 2) to train recurrent memory")
     loss_config.validate_cycles(shape.cycles for shape in episode_mix)
-    expected = Counter({(shape.cycles, shape.batch_size): shape.microbatches for shape in episode_mix})
-    accumulation = sum(expected.values())
-    remaining = expected.copy()
+    valid_shapes = {(shape.cycles, shape.batch_size) for shape in episode_mix}
     group_targets = {shape.cycles: 0 for shape in episode_mix}
     batches = []
     data_state = None
     synchronize(device)
     started = time.monotonic()
     # Only token tensors are staged. Every forward graph is freed by its own backward.
-    for _ in range(accumulation):
-        inputs, targets, data_state = next(loader)
-        cycles = _episode_cycles(inputs, targets, text_length)
-        shape = (cycles, inputs.size(0))
-        if remaining[shape] <= 0:
-            raise ValueError("Loader batch does not match the configured episode mix")
-        remaining[shape] -= 1
-        inputs, targets = inputs.cpu(), targets.cpu()
-        count = int(targets.ne(-1).sum() + eom_supervision(targets, text_length, cycles).sum())
-        if count == 0:
-            raise ValueError("SFT microbatch has no supervised targets")
-        group_targets[cycles] += count
-        batches.append((inputs, targets, cycles, count))
+    if planned_update is None:
+        expected = Counter({(shape.cycles, shape.batch_size): shape.microbatches for shape in episode_mix})
+        accumulation = sum(expected.values())
+        remaining = expected.copy()
+        for _ in range(accumulation):
+            inputs, targets, data_state = next(loader)
+            cycles = _episode_cycles(inputs, targets, text_length)
+            shape = (cycles, inputs.size(0))
+            if remaining[shape] <= 0:
+                raise ValueError("Loader batch does not match the configured episode mix")
+            remaining[shape] -= 1
+            staged = _stage_microbatch(inputs, targets, text_length)
+            group_targets[cycles] += staged[3]
+            batches.append(staged)
+    else:
+        data_state = planned_update.data_state
+        for inputs, targets in planned_update.batches:
+            cycles = _episode_cycles(inputs, targets, text_length)
+            if (cycles, inputs.size(0)) not in valid_shapes:
+                raise ValueError("Loader batch does not match the configured episode mix")
+            staged = _stage_microbatch(inputs, targets, text_length)
+            group_targets[cycles] += staged[3]
+            batches.append(staged)
+        accumulation = len(batches)
+        if accumulation == 0:
+            raise ValueError("SFT update has no microbatches")
 
     total_targets = sum(group_targets.values())
+    present_groups = [c for c, count in group_targets.items() if count > 0]
+    weight_norm = 1.0
+    if loss_config.mode is LossWeighting.GROUP_TOKEN:
+        present_weight_sum = sum(loss_config.group_weights[c] for c in present_groups)
+        if present_weight_sum <= 0:
+            raise ValueError("SFT update has zero total group loss weight")
+        if len(present_groups) != len(group_targets):
+            weight_norm = present_weight_sum
+
+    max_update_cycles = max(cycles for _, _, cycles, _ in batches)
+    summary_param = getattr(model, "summary_embedding", None)
+    freeze_summary = max_update_cycles == 1 and summary_param is not None
+    prev_summary_grad = summary_param.requires_grad if freeze_summary else None
+
     optimizer.zero_grad(set_to_none=True)
     cycle_sums = {c: torch.zeros(c, device=device) for c in group_targets}
     cycle_counts = {c: torch.zeros(c, dtype=torch.int64, device=device) for c in group_targets}
     objective = torch.zeros((), device=device)
-    for cpu_inputs, cpu_targets, cycles, count in batches:
-        inputs = cpu_inputs.to(device=device, dtype=torch.long)
-        targets = cpu_targets.to(device=device)
-        loss, sums, counts = sft_episode_loss(forward_cycle, inputs, targets, text_length, cycles)
-        require_finite_loss(loss, step)
-        if loss_config.mode is LossWeighting.GLOBAL_TOKEN:
-            scale = count / total_targets
-        elif loss_config.mode is LossWeighting.MICROBATCH:
-            scale = 1.0 / accumulation
-        else:
-            scale = loss_config.group_weights[cycles] * count / group_targets[cycles]
-        (loss * scale).backward()
-        objective.add_(loss.detach(), alpha=scale)
-        cycle_sums[cycles] += sums
-        cycle_counts[cycles] += counts
-        del loss, inputs, targets, sums, counts
-    require_finite_gradients(model, step)
-    optimizer.step()
-    optimizer.zero_grad(set_to_none=True)
-    require_finite_state(model, optimizer, step)
+    try:
+        if freeze_summary:
+            summary_param.requires_grad_(False)
+        for cpu_inputs, cpu_targets, cycles, count in batches:
+            inputs = cpu_inputs.to(device=device, dtype=torch.long)
+            targets = cpu_targets.to(device=device)
+            loss, sums, counts = sft_episode_loss(forward_cycle, inputs, targets, text_length, cycles)
+            require_finite_loss(loss, step)
+            if loss_config.mode is LossWeighting.GLOBAL_TOKEN:
+                scale = count / total_targets
+            elif loss_config.mode is LossWeighting.MICROBATCH:
+                scale = 1.0 / accumulation
+            else:
+                scale = (loss_config.group_weights[cycles] / weight_norm) * count / group_targets[cycles]
+            (loss * scale).backward()
+            objective.add_(loss.detach(), alpha=scale)
+            cycle_sums[cycles] += sums
+            cycle_counts[cycles] += counts
+            del loss, inputs, targets, sums, counts
+        require_finite_gradients(
+            model, step,
+            frozen_parameter=summary_param if freeze_summary else None,
+        )
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        require_finite_state(model, optimizer, step)
+    finally:
+        if freeze_summary:
+            summary_param.requires_grad_(prev_summary_grad)
+
     synchronize(device)
     elapsed = time.monotonic() - started
     total_sum = sum(sums.sum() for sums in cycle_sums.values())
     total_count = sum(counts.sum() for counts in cycle_counts.values())
-    groups = {
-        str(c): {
-            "loss": (cycle_sums[c].sum() / cycle_counts[c].sum()).item(),
-            "supervised_targets": int(cycle_counts[c].sum().item()),
-            "cycle_losses": (cycle_sums[c] / cycle_counts[c].clamp(min=1)).tolist(),
-        }
-        for c in group_targets
-    }
     return {
         "completed_updates": step + 1,
         "loss": objective.item(),
         "token_loss": (total_sum / total_count).item(),
-        "episode_groups": groups,
+        "episode_groups": _group_metrics(cycle_sums, cycle_counts, group_targets),
         "supervised_targets": int(total_count.item()),
         "duration_seconds": elapsed,
     }, data_state
@@ -154,10 +217,26 @@ def evaluate_sft_loss(forward_cycle, loader, batches, text_length):
         raise ValueError("Evaluation needs a positive number of batches")
     total = None
     count = None
-    for _ in range(batches):
-        inputs, targets, _ = next(loader)
+    for batch_idx in range(batches):
+        try:
+            inputs, targets, _ = next(loader)
+        except StopIteration as exc:
+            raise ValueError(
+                f"SFT validation dataset exhausted after {batch_idx} of {batches} eval batches "
+                f"(shortfall: {batches - batch_idx})"
+            ) from exc
         cycles = _episode_cycles(inputs, targets, text_length)
         _, sums, counts = sft_episode_loss(forward_cycle, inputs.long(), targets, text_length, cycles)
-        total = sums.sum() if total is None else total + sums.sum()
+        batch_sum = sums.sum()
+        if not torch.isfinite(batch_sum).item():
+            raise FloatingPointError(f"Non-finite validation loss on eval batch {batch_idx + 1} of {batches}")
+        total = batch_sum if total is None else total + batch_sum
         count = counts.sum() if count is None else count + counts.sum()
-    return (total / count).item()
+    if count is None or count.item() == 0:
+        raise ValueError("SFT validation batches have no supervised targets")
+    if not torch.isfinite(total).item():
+        raise FloatingPointError("Non-finite validation loss sum")
+    mean = (total / count).item()
+    if not math.isfinite(mean):
+        raise FloatingPointError(f"Non-finite validation loss mean: {mean}")
+    return mean

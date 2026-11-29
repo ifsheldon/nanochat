@@ -11,11 +11,12 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 import logging
+import math
 import os
 from pathlib import Path
 
 from nanochat.paths import configure_runtime_paths, get_run_dir
-from nanochat.sft_training import LossWeighting, SFTLossConfig
+from nanochat.sft_training import LossWeighting, SFTLossConfig, sft_lr_multiplier
 
 logger = logging.getLogger(__name__)
 
@@ -66,10 +67,29 @@ def parse_args(argv=None):
     del args.loss_weighting, args.group_loss_weights
     if args.num_iterations != -1 and args.num_iterations <= 0:
         parser.error("--num-iterations must be positive or -1 for one epoch")
-    if args.eval_every == 0 or args.save_every == 0 or (args.eval_batches is not None and args.eval_batches <= 0):
-        parser.error("eval/save intervals must be positive or -1, and eval batches must be positive")
-    if not 0 < args.init_lr_frac <= 1:
+    if (args.eval_every != -1 and args.eval_every <= 0) or (args.save_every != -1 and args.save_every <= 0):
+        parser.error("--eval-every and --save-every must be positive or -1")
+    if args.eval_batches is not None and args.eval_batches <= 0:
+        parser.error("--eval-batches must be positive")
+    if args.total_batch_size is not None and args.total_batch_size <= 0:
+        parser.error("--total-batch-size must be positive")
+    if args.mmlu_epochs < 0 or args.gsm8k_epochs < 0:
+        parser.error("--mmlu-epochs and --gsm8k-epochs must be nonnegative")
+    if args.load_optimizer not in (0, 1):
+        parser.error("--load-optimizer must be 0 or 1")
+    for name in ("embedding_lr", "unembedding_lr", "matrix_lr", "scalar_lr"):
+        value = getattr(args, name)
+        if value is not None and (not math.isfinite(value) or value < 0):
+            parser.error(f"--{name.replace('_', '-')} must be finite and nonnegative")
+    if not math.isfinite(args.init_lr_frac) or not 0 < args.init_lr_frac <= 1:
         parser.error("--init-lr-frac must be in (0, 1]")
+    for name in ("warmup_ratio", "warmdown_ratio", "final_lr_frac"):
+        if not math.isfinite(getattr(args, name)):
+            parser.error(f"--{name.replace('_', '-')} must be finite")
+    try:
+        sft_lr_multiplier(0.0, args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac)
+    except ValueError as exc:
+        parser.error(str(exc))
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         parser.error("RLM SFT supports one process; do not launch with torchrun")
     return args
@@ -82,12 +102,16 @@ def get_muon_momentum(step):
 
 def run(args):
     import torch
-    from nanochat.checkpoint_manager import find_last_step, save_checkpoint
+    from nanochat.checkpoint_manager import save_checkpoint
     from nanochat.common import COMPUTE_DTYPE, compute_init
-    from nanochat.rlm_inference import load_rlm_checkpoint, tokenizer_fingerprint
+    from nanochat.rlm_inference import (
+        load_rlm_checkpoint, load_rlm_checkpoint_with_optimizer, tokenizer_fingerprint,
+    )
     from nanochat.rlm_sft import evaluate_sft_loss, sft_update
     from nanochat.rlm_training import cuda_metrics, synchronize, write_json
-    from nanochat.sft_dataloader import episode_mix_chunks, sft_mixed_episode_loader
+    from nanochat.sft_dataloader import (
+        episode_mix_chunks, plan_sft_epoch, render_sft_planned_updates, sft_mixed_episode_loader,
+    )
     from nanochat.sft_training import SFTProgress, sft_lr_multiplier
     from nanochat.training_runtime import check_training_memory
     from tasks.common import TaskMixture
@@ -104,14 +128,26 @@ def run(args):
     check_training_memory(device, 0)
 
     checkpoint_dir = args.checkpoint_dir.expanduser().absolute()
-    step_loaded = find_last_step(checkpoint_dir) if args.step is None else args.step
-    model, tokenizer, pretrain_metadata = load_rlm_checkpoint(checkpoint_dir, step_loaded, device)
+    if args.load_optimizer:
+        model, tokenizer, pretrain_metadata, optimizer_state, source_info = load_rlm_checkpoint_with_optimizer(
+            checkpoint_dir, args.step, device,
+        )
+    else:
+        model, tokenizer, pretrain_metadata = load_rlm_checkpoint(checkpoint_dir, args.step, device)
+        optimizer_state, source_info = None, None
+    step_loaded = pretrain_metadata.get("step", args.step)
     model.train()
     pretrain_config = pretrain_metadata["training_config"]
     for name in ("total_batch_size", "embedding_lr", "unembedding_lr", "matrix_lr", "scalar_lr"):
         if getattr(args, name) is None:
             setattr(args, name, pretrain_config[name])
             logger.info("Inherited %s=%s from pretraining", name, pretrain_config[name])
+    for name in ("embedding_lr", "unembedding_lr", "matrix_lr", "scalar_lr"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative, got {value}")
+    if args.total_batch_size <= 0:
+        raise ValueError(f"total_batch_size must be positive, got {args.total_batch_size}")
     text_length = model.config.text_length
     pattern_positions = episode_mix_chunks(args.episode_mix) * text_length
     if args.total_batch_size != pattern_positions:
@@ -127,14 +163,11 @@ def run(args):
     )
     base_lrs = [group["lr"] for group in optimizer.param_groups]
     optimizer_source = None
-    if args.load_optimizer:
-        optimizer_path = checkpoint_dir / f"optim_{step_loaded:06d}_rank0.pt"
-        if optimizer_path.is_file():
-            optimizer.load_state_dict(torch.load(optimizer_path, map_location=device))
-            optimizer_source = str(optimizer_path)
-            logger.info("Loaded optimizer moments from %s", optimizer_path)
-        else:
-            logger.warning("Optimizer checkpoint not found at %s; starting with fresh moments", optimizer_path)
+    if args.load_optimizer and optimizer_state is not None:
+        optimizer.load_state_dict(optimizer_state)
+        del optimizer_state
+        optimizer_source = source_info["optimizer_path"] or source_info["path"]
+        logger.info("Loaded optimizer moments from %s", optimizer_source)
     for group, base_lr in zip(optimizer.param_groups, base_lrs):
         group["lr"] = base_lr * args.init_lr_frac
         group["initial_lr"] = group["lr"]
@@ -154,18 +187,51 @@ def run(args):
         *[MMLU(subset="all", split="auxiliary_train") for _ in range(args.mmlu_epochs)],
         *[GSM8K(subset="main", split="train") for _ in range(args.gsm8k_epochs)],
     ])
-    val_dataset = TaskMixture([
-        SmolTalk(split="test"),
-        MMLU(subset="all", split="test", stop=5200),
-        GSM8K(subset="main", split="test", stop=420),
-    ])
+    val_dataset = None
+    if args.eval_every > 0:
+        val_dataset = TaskMixture([
+            SmolTalk(split="test"),
+            MMLU(subset="all", split="test", stop=5200),
+            GSM8K(subset="main", split="test", stop=420),
+        ])
     logger.info("Training mixture: %d conversations (MMLU x%d, GSM8K x%d)", len(train_dataset), args.mmlu_epochs, args.gsm8k_epochs)
 
-    def data_loader(dataset, loader_device):
-        return sft_mixed_episode_loader(dataset, tokenizer, text_length, args.episode_mix, loader_device)
+    plan = plan_sft_epoch(
+        train_dataset, tokenizer, text_length, args.episode_mix, args.total_batch_size,
+        loss_config=args.loss_config,
+    )
+    plan_summary = {
+        "eligible_conversations": plan.eligible_conversations,
+        "skipped_unsupervised": plan.skipped_unsupervised,
+        "complete_base_updates": plan.complete_base_updates,
+        "microbatches_by_cycles": {str(cycles): count for cycles, count in plan.microbatches_by_cycles.items()},
+        "surplus_long_rows_by_cycles": {str(cycles): count for cycles, count in plan.surplus_long_rows_by_cycles.items()},
+        "surplus_long_rows": sum(plan.surplus_long_rows_by_cycles.values()),
+        "planned_updates": plan.planned_updates,
+        "active_updates": plan.active_updates,
+        "skipped_zero_weight_updates": plan.skipped_zero_weight_updates,
+        "target_batch_size": plan.target_batch_size,
+        "min_allocated_text_positions": plan.min_allocated_text_positions,
+        "max_allocated_text_positions": plan.max_allocated_text_positions,
+    }
+    logger.info("%s", json.dumps({"epoch_plan": plan_summary}, allow_nan=False))
+    logger.info(
+        "Planned SFT epoch: %d eligible (%d skipped), %d base updates, microbatches=%s, "
+        "surplus_long=%s, U_active=%d/%d, allocated_text_positions=[%d..%d] vs target B=%d",
+        plan.eligible_conversations, plan.skipped_unsupervised, plan.complete_base_updates,
+        dict(plan.microbatches_by_cycles), dict(plan.surplus_long_rows_by_cycles),
+        plan.active_updates, plan.planned_updates,
+        plan.min_allocated_text_positions, plan.max_allocated_text_positions, plan.target_batch_size,
+    )
 
-    train_loader = data_loader(train_dataset, torch.device("cpu"))
-    progress = SFTProgress(len(train_dataset), args.num_iterations)
+    def val_loader():
+        return sft_mixed_episode_loader(
+            val_dataset, tokenizer, text_length, args.episode_mix, device,
+            allow_wrap=False,
+        )
+
+    train_updates = render_sft_planned_updates(plan, train_dataset, tokenizer, torch.device("cpu"))
+    progress = SFTProgress(len(train_dataset), args.num_iterations, total_updates=plan.active_updates)
     sft_lr_multiplier(0.0, args.warmup_ratio, args.warmdown_ratio, args.final_lr_frac)
 
     output_checkpoints = args.output_dir / "checkpoints"
@@ -185,6 +251,7 @@ def run(args):
         "source_checkpoint": {"dir": str(checkpoint_dir), "step": step_loaded, "optimizer": optimizer_source},
         "model_config": asdict(model.config), "sft_config": sft_config,
         "accumulation_steps": accumulation, "training_conversations": len(train_dataset),
+        "epoch_plan": plan_summary,
         "supervision": "assistant_text_targets_and_eom_readouts_of_assistant_tokens",
         "tokenizer_sha256": tokenizer_fingerprint(), "compute_dtype": str(COMPUTE_DTYPE),
         "torch": torch.__version__, "started_at": datetime.now(timezone.utc).isoformat(),
@@ -209,16 +276,20 @@ def run(args):
 
     val_loss = None
     val_loss_step = None
+    min_val_loss = None
     step = 0
     training_seconds = 0.0
     while True:
         check_training_memory(device, step)
         last_step = progress.done
         save_now = last_step or (args.save_every > 0 and step > 0 and step % args.save_every == 0)
-        if last_step or (args.eval_every > 0 and (step % args.eval_every == 0 or save_now)):
-            val_loss = evaluate_sft_loss(forward_cycle, data_loader(val_dataset, device), args.eval_batches, text_length)
+        if args.eval_every > 0 and (last_step or step % args.eval_every == 0 or save_now):
+            val_loss = evaluate_sft_loss(forward_cycle, val_loader(), args.eval_batches, text_length)
+            if not math.isfinite(val_loss):
+                raise FloatingPointError(f"Non-finite validation loss at step {step}: {val_loss}")
             val_loss_step = step
-            logger.info("%s", json.dumps({"step": step, "val_loss": val_loss}))
+            min_val_loss = val_loss if min_val_loss is None else min(min_val_loss, val_loss)
+            logger.info("%s", json.dumps({"step": step, "val_loss": val_loss}, allow_nan=False))
         if save_now:
             synchronize(device)
             save_checkpoint(output_checkpoints, step, model.state_dict(),
@@ -234,9 +305,11 @@ def run(args):
                 group["momentum"] = momentum
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
+        planned_update = next(train_updates)
         metrics, data_state = sft_update(
-            model, forward_cycle, optimizer, train_loader, step,
+            model, forward_cycle, optimizer, None, step,
             episode_mix=args.episode_mix, loss_config=args.loss_config,
+            planned_update=planned_update,
         )
         progress.complete_update(data_state)
         step = progress.step
@@ -244,18 +317,25 @@ def run(args):
         metrics.update({
             "lr_multiplier": lrm, "progress": progress.fraction, "epoch": progress.epoch,
             "consumed_conversations": progress.consumed,
-            "text_positions_per_second": args.total_batch_size / metrics["duration_seconds"],
+            "allocated_text_positions": planned_update.allocated_text_positions,
+            "non_padding_text_positions": planned_update.non_padding_text_positions,
+            "text_positions_per_second": planned_update.allocated_text_positions / metrics["duration_seconds"],
             "training_seconds": training_seconds, **cuda_metrics(device),
         })
         with metrics_path.open("a") as stream:
             stream.write(json.dumps(metrics, allow_nan=False) + "\n")
-        logger.info("%s", json.dumps(metrics))
+        logger.info("%s", json.dumps(metrics, allow_nan=False))
         logger.info("Update %d (%.1f%%): loss %.4f, %.2f s", step, 100 * progress.fraction, metrics["loss"], metrics["duration_seconds"])
+    if min_val_loss is None:
+        logger.info("Minimum validation loss: unmeasured")
+    else:
+        logger.info("Minimum validation loss: %.4f", min_val_loss)
     report = {"status": "completed", "completed_updates": step, "val_loss": val_loss,
+              "min_val_loss": min_val_loss,
               "consumed_conversations": progress.consumed, "epoch": progress.epoch,
               "training_seconds": training_seconds, "checkpoint_dir": str(output_checkpoints)}
     write_json(args.output_dir / "result.json", report)
-    logger.info("%s", json.dumps(report))
+    logger.info("%s", json.dumps(report, allow_nan=False))
 
 
 def main():

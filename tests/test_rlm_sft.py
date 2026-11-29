@@ -1,13 +1,17 @@
 """Assistant-only episode supervision for recurrent SFT."""
 
 import copy
+import json
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 from nanochat.rlm import RecurrentGPT, RLMConfig
-from nanochat.sft_dataloader import parse_episode_mix
+from nanochat.sft_dataloader import (
+    SFTDataState, RenderedSFTUpdate, parse_episode_mix, plan_sft_epoch,
+    render_sft_planned_updates, sft_mixed_episode_loader,
+)
 from nanochat.rlm_sft import eom_supervision, evaluate_sft_loss, sft_episode_loss, sft_update
 
 
@@ -285,3 +289,199 @@ def test_update_rejects_nonfinite_state_after_optimizer_step():
     with pytest.raises(FloatingPointError, match='Non-finite model or optimizer state'):
         sft_update(model, model.forward_cycle, optimizer, iter(batches), 0,
                    episode_mix=parse_episode_mix('2x2:2,3x1:1'), loss_config=configured_loss('global-token'))
+
+
+def test_bos_padded_tail_row_contributes_zero_loss_and_zero_targets():
+    actual = small_model()
+    reference = copy.deepcopy(actual)
+    inputs, targets, _ = episode()
+    # Pad row 1 with masked BOS (all -1 targets).
+    bos_row_inputs = torch.zeros((1, CYCLES * TEXT), dtype=torch.int32)
+    bos_row_targets = torch.full((1, CYCLES * TEXT), -1, dtype=torch.int64)
+    padded_inputs = torch.cat((inputs[:1], bos_row_inputs), dim=0)
+    padded_targets = torch.cat((targets[:1], bos_row_targets), dim=0)
+
+    ref_upd = RenderedSFTUpdate(
+        batches=((inputs[:1], targets[:1]),),
+        data_state=SFTDataState(consumed=1, epoch=1),
+        allocated_text_positions=CYCLES * TEXT,
+        non_padding_text_positions=CYCLES * TEXT,
+    )
+    pad_upd = RenderedSFTUpdate(
+        batches=((padded_inputs, padded_targets),),
+        data_state=SFTDataState(consumed=1, epoch=1),
+        allocated_text_positions=2 * CYCLES * TEXT,
+        non_padding_text_positions=CYCLES * TEXT,
+    )
+    mix_ref = parse_episode_mix("3x1:1")
+    mix_pad = parse_episode_mix("3x2:1")
+    # Use a 2-shape mix so max(cycles) >= 2 and test global-token equivalence.
+    loss_cfg = configured_loss("global-token", cycles=(3,))
+    # Wrap via 2c+3c mix where 2c is absent to test both global-token and group-token renormalization!
+    for mode in ("global-token", "group-token"):
+        m1, m2 = copy.deepcopy(actual), copy.deepcopy(actual)
+        cfg = configured_loss(mode, "2:0.3,3:0.7" if mode == "group-token" else None, cycles=(2, 3))
+        mix2 = parse_episode_mix("2x1:1,3x1:1")
+        mix2_pad = parse_episode_mix("2x1:1,3x2:1")
+        res1, _ = sft_update(m1, m1.forward_cycle, torch.optim.SGD(m1.parameters(), lr=0.05), None, 0,
+                             episode_mix=mix2, loss_config=cfg, planned_update=ref_upd)
+        res2, _ = sft_update(m2, m2.forward_cycle, torch.optim.SGD(m2.parameters(), lr=0.05), None, 0,
+                             episode_mix=mix2_pad, loss_config=cfg, planned_update=pad_upd)
+        assert res1["loss"] == pytest.approx(res2["loss"], abs=1e-6)
+        assert res1["supervised_targets"] == res2["supervised_targets"]
+        assert res2["episode_groups"]["2"] == {
+            "loss": None, "supervised_targets": 0,
+            "cycle_losses": [None, None], "cycle_supervised_targets": [0, 0],
+        }
+        json.dumps(res2, allow_nan=False)
+        for p1, p2 in zip(m1.parameters(), m2.parameters()):
+            torch.testing.assert_close(p1, p2, atol=1e-6, rtol=1e-5)
+
+
+def test_single_cycle_only_update_preserves_summary_embedding_and_next_update_trains_it():
+    class Tok:
+        def get_bos_token_id(self):
+            return 0
+
+        def render_conversation(self, conv, max_tokens=None):
+            return conv[0][:max_tokens], conv[1][:max_tokens]
+
+    def conv(length, start=1):
+        return [0, *range(start, start + length - 1)], [0, *([1] * (length - 1))]
+
+    # 11x1c, 1x2c, 1x3c on 1x3:2,2x1:1,3x1:1 (B=11 chunks) -> update 0 is 1c-only, update 1 has 1c, 2c, 3c.
+    dataset = [
+        *[conv(5, start=1 + i) for i in range(11)],
+        conv(9, start=10),
+        conv(13, start=20),
+    ]
+    mix = parse_episode_mix("1x3:2,2x1:1,3x1:1")
+    loss_cfg = configured_loss("group-token", "1:0.2,2:0.3,3:0.5", cycles=(1, 2, 3))
+    plan = plan_sft_epoch(dataset, Tok(), TEXT, mix, 11 * TEXT, loss_config=loss_cfg)
+    assert plan.active_updates == 2
+    assert all(mb.cycles == 1 for mb in plan.updates[0].microbatches)
+    assert any(mb.cycles > 1 for mb in plan.updates[1].microbatches)
+
+    model = small_model()
+    optimizer = model.setup_optimizer(embedding_lr=0.1, unembedding_lr=0.01, matrix_lr=0.01, scalar_lr=0.1, weight_decay=0.0)
+    # Prime Adam state with one multi-cycle step first so moments/step count exist and are non-zero.
+    prime_batches = mixed_batches()
+    sft_update(model, model.forward_cycle, optimizer, iter(prime_batches), 0,
+               episode_mix=parse_episode_mix("2x2:2,3x1:1"), loss_config=configured_loss("global-token"))
+
+    summary_before = model.summary_embedding.detach().clone()
+    summary_state_before = {
+        k: v.clone() if isinstance(v, torch.Tensor) else v
+        for k, v in optimizer.state[model.summary_embedding].items()
+    }
+    updates = render_sft_planned_updates(plan, dataset, Tok(), torch.device("cpu"))
+    upd0 = next(updates)
+    metrics0, _ = sft_update(model, model.forward_cycle, optimizer, None, 1,
+                             episode_mix=mix, loss_config=loss_cfg, planned_update=upd0)
+    assert model.summary_embedding.requires_grad is True
+    torch.testing.assert_close(model.summary_embedding, summary_before)
+    for k, before_val in summary_state_before.items():
+        after_val = optimizer.state[model.summary_embedding][k]
+        if isinstance(before_val, torch.Tensor):
+            torch.testing.assert_close(after_val, before_val)
+        else:
+            assert after_val == before_val
+    assert metrics0["episode_groups"]["2"]["loss"] is None
+    assert metrics0["episode_groups"]["3"]["loss"] is None
+    json.dumps(metrics0, allow_nan=False)
+
+    upd1 = next(updates)
+    sft_update(model, model.forward_cycle, optimizer, None, 2,
+               episode_mix=mix, loss_config=loss_cfg, planned_update=upd1)
+    assert not torch.equal(model.summary_embedding, summary_before)
+
+
+def test_masked_cycle_and_measured_zero_loss_reporting_and_reconstruction():
+    model = small_model()
+    reference = copy.deepcopy(model)
+    # 3 cycles of width 4: cycle 0 fully masked, cycle 1 supervised (EOM=False, text=4),
+    # cycle 2 supervised including EOM readout (targets[7] != -1) with measured zero loss.
+    inputs = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]], dtype=torch.int32)
+    targets = torch.tensor([[-1, -1, -1, -1, 5, 6, 7, 8, 9, 10, 11, 12]], dtype=torch.int64)
+
+    class ZeroCycle2Wrapper:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __call__(self, text_ids, memory=None, targets=None, loss_reduction="none", *, write_memory=True):
+            out = self.inner(text_ids, memory=memory, targets=targets, loss_reduction=loss_reduction, write_memory=write_memory)
+            if not write_memory:  # final cycle (cycle 2) -> exact 0.0 measured loss
+                out = copy.copy(out)
+                out.loss = torch.zeros_like(out.loss)
+            return out
+
+    upd = RenderedSFTUpdate(
+        batches=((inputs, targets),),
+        data_state=SFTDataState(consumed=1, epoch=1),
+        allocated_text_positions=12,
+        non_padding_text_positions=12,
+    )
+    mix = parse_episode_mix("3x1:1,2x1:1")
+    loss_cfg = configured_loss("global-token", cycles=(2, 3))
+    opt = torch.optim.SGD(model.parameters(), lr=0.05)
+    metrics, _ = sft_update(model, ZeroCycle2Wrapper(model.forward_cycle), opt, None, 0,
+                            episode_mix=mix, loss_config=loss_cfg, planned_update=upd)
+    group3 = metrics["episode_groups"]["3"]
+    assert group3["cycle_supervised_targets"] == [0, 4, 5]  # cycle 2 includes EOM + 4 text targets
+    assert group3["cycle_losses"][0] is None
+    assert group3["cycle_losses"][1] > 0.0
+    assert group3["cycle_losses"][2] == 0.0
+    reconstructed = sum(
+        loss * count for loss, count in zip(group3["cycle_losses"], group3["cycle_supervised_targets"]) if count > 0
+    ) / group3["supervised_targets"]
+    assert reconstructed == pytest.approx(group3["loss"], abs=1e-6)
+    json.dumps(metrics, allow_nan=False)
+
+    # Compare optimizer update against manual objective over the same masked/zero-loss cycles.
+    ref_opt = torch.optim.SGD(reference.parameters(), lr=0.05)
+    loss, _, _ = sft_episode_loss(ZeroCycle2Wrapper(reference.forward_cycle), inputs.long(), targets, TEXT, 3)
+    loss.backward()
+    ref_opt.step()
+    for p, p_ref in zip(model.parameters(), reference.parameters()):
+        torch.testing.assert_close(p, p_ref, atol=1e-6, rtol=1e-5)
+
+
+def test_sft_episode_loss_and_evaluate_sft_loss_guard_zero_targets_nonfinite_and_shortfall():
+    model = small_model()
+    inputs, targets, _ = episode()
+    all_masked = torch.full_like(targets, -1)
+    with pytest.raises(ValueError, match="no supervised targets"):
+        sft_episode_loss(model.forward_cycle, inputs.long(), all_masked, TEXT, CYCLES)
+
+    # One masked cycle within a supervised microbatch is valid.
+    partial_masked = targets.clone()
+    partial_masked[:, :TEXT] = -1
+    loss, _, counts = sft_episode_loss(model.forward_cycle, inputs.long(), partial_masked, TEXT, CYCLES)
+    assert counts[0].item() == 0 and torch.isfinite(loss)
+
+    with pytest.raises(ValueError, match="no supervised targets"):
+        evaluate_sft_loss(model.forward_cycle, iter([(inputs, all_masked, None)]), 1, TEXT)
+
+    def nonfinite_forward(text_ids, memory=None, targets=None, loss_reduction="none", *, write_memory=True):
+        out = model.forward_cycle(text_ids, memory=memory, targets=targets, loss_reduction=loss_reduction, write_memory=write_memory)
+        out = copy.copy(out)
+        out.loss = torch.full_like(out.loss, float("nan"))
+        return out
+
+    with pytest.raises(FloatingPointError, match="eval batch 1 of 2"):
+        evaluate_sft_loss(nonfinite_forward, iter([(inputs, targets, None)] * 2), 2, TEXT)
+
+    # Undersized non-wrapping validation loader reports shortfall instead of wrapping.
+    class Tok:
+        def get_bos_token_id(self):
+            return 0
+
+        def render_conversation(self, conv, max_tokens=None):
+            return conv[0][:max_tokens], conv[1][:max_tokens]
+
+    val_ds = [([0, 1, 2, 3, 4], [0, 1, 1, 1, 1]), ([0, 1, 2, 3, 4, 5, 6, 7, 8], [0, *([1] * 8)])]
+    val_loader = sft_mixed_episode_loader(
+        val_ds, Tok(), TEXT, parse_episode_mix("1x1:1,2x1:1"), torch.device("cpu"), allow_wrap=False,
+    )
+    with pytest.raises(ValueError, match="shortfall: 2"):
+        evaluate_sft_loss(model.forward_cycle, val_loader, 4, TEXT)

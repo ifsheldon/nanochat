@@ -203,13 +203,14 @@ def sft_mixed_episode_loader(
     def refill_buffer():
         nonlocal cursor, consumed, epoch
         skips = 0
-        reads_without_short = 0
-        while len(waiting[0]) < buffer_size and reads_without_short < cycle_length:
+        reads = 0
+        while len(waiting[0]) < buffer_size and reads < cycle_length:
             ids, mask = tokenizer.render_conversation(dataset[cursor], max_tokens=None)
             cursor += world_size
             if cursor >= dataset_size:
                 cursor %= dataset_size
                 epoch += 1
+            reads += 1
 
             ids, mask = ids[:capacities[-1]], mask[:capacities[-1]]
             if not any(mask[1:]):
@@ -224,7 +225,6 @@ def sft_mixed_episode_loader(
             skips = 0
             level = next(i for i, capacity in enumerate(capacities) if len(ids) <= capacity)
             waiting[level].append((ids, mask))
-            reads_without_short = 0 if level == 0 else reads_without_short + 1
 
     def build_row(level):
         nonlocal consumed
@@ -232,10 +232,16 @@ def sft_mixed_episode_loader(
         row, mask_row = [], []
         while len(row) < capacity:
             refill_buffer()
+            if not row and level > 0 and waiting[level]:
+                conv, conv_mask = waiting[level].pop(0)
+                row.extend(conv)
+                mask_row.extend(conv_mask)
+                consumed += world_size
+                continue
+
             remaining = capacity - len(row)
-            opens_long_episode = not row and level > 0 and waiting[level]
             best = None
-            for pool in ([level] if opens_long_episode else range(level + 1)):
+            for pool in range(level + 1):
                 for i, (conv, _) in enumerate(waiting[pool]):
                     if len(conv) <= remaining and (best is None or len(conv) > best[0]):
                         best = (len(conv), pool, i)

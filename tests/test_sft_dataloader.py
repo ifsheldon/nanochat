@@ -195,6 +195,37 @@ def test_mix_without_any_fitting_conversation_raises_instead_of_looping():
         next(mixed_loader([conversation(12)], "2x1:1,4x1:1"))
 
 
+def test_mixed_loader_refill_makes_at_most_one_pass_when_short_is_scarce():
+    short = conversation(9)
+    longs = [conversation(12, start=20 * (index + 1)) for index in range(9)]
+    batches = mixed_loader([short, *longs], "2x1:1,4x1:1", buffer_size=100)
+    x, _, state = next(batches)
+    assert x.shape == (1, 8)
+    assert state.epoch <= 2
+
+    seen_longs = []
+    for index in range(9):
+        long_x, _, _ = next(batches)
+        assert long_x.shape == (1, 16)
+        seen_longs.append(long_x[0, 1].item())
+        if index < 8:
+            short_x, _, _ = next(batches)
+            assert short_x.shape == (1, 8)
+    assert seen_longs == [conv[0][1] for conv in longs]
+
+
+def test_mixed_loader_opens_long_episodes_fifo_instead_of_longest_first():
+    short = conversation(9)
+    longs = [conversation(10, start=20), conversation(12, start=40), conversation(15, start=60)]
+    batches = mixed_loader([short, *longs], "2x1:1,4x1:1", buffer_size=4)
+    for expected in longs:
+        short_x, _, _ = next(batches)
+        assert short_x.shape == (1, 8)
+        long_x, _, _ = next(batches)
+        assert long_x.shape == (1, 16)
+        assert long_x[0, :len(expected[0])].tolist() == expected[0]
+
+
 def test_arrival_cropping_prevents_buffer_clog_and_matches_single_length_mixed_loader():
     late_reply = ([0, *range(100, 120)], [0] * 12 + [1] * 9)
     dataset = [

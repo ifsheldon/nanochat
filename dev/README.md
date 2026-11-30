@@ -1,33 +1,45 @@
 # Development documentation
 
-Training guides and experiment records are grouped by hardware.
-The RLM architecture section covers model design and analysis.
+RLM architecture and training documentation are separated under `RLM-architecture/` and `RLM-training/`.
+Base NanoChat DGX Spark guides live under `spark-training/`.
 Run commands from the repository root unless a guide says otherwise.
-
-## Spark training
-
-- [Six-layer demo and smoke tests](spark-training/SPARK.md)
-- [D24 training and final evaluation results](spark-training/SPARK_D24.md)
-- [RLM training, evaluation, and measured results](spark-training/SPARK_RLM.md)
-- [ARC-Easy and HumanEval answer and failure analysis](spark-training/SPARK_ARC_EASY_HUMANEVAL_ANALYSIS.md)
-
-## H100 training
-
-- [Pretraining on 1, 2, or 4 H100 GPUs with the supplied files](h100-training/H100_RLM.md)
 
 ## RLM architecture
 
-- [Terminology, model design, data contract, and architectural experiments](RLM-architecture/RLM_DESIGN.md)
-- [Document-length and memory-boundary analysis](RLM-architecture/SPARK_RLM_DOCUMENT_BOUNDARIES.md)
-- [Long documents and conversations: packer behaviour, decisions, and plan](RLM-architecture/RLM_LONG_DOCUMENTS.md)
-- [SFT loss weighting: objectives, tradeoffs, and measured supervision](RLM-architecture/RLM_SFT_LOSS_WEIGHTING.md)
-- [RLM proposal and source repository](https://github.com/ifsheldon/recurrent-latent-memory)
-- [Interactive memory-cycle illustration](https://recurrent-latent-memory.reify.ing)
+- [Terminology, model design, inference contract, and RMT comparison](RLM-architecture/RLM_DESIGN.md)
+- [Local `recurrent-latent-memory` proposal repository](RLM-architecture/recurrent-latent-memory/README.md) ([GitHub repository](https://github.com/ifsheldon/recurrent-latent-memory) and [interactive memory-cycle illustration](https://recurrent-latent-memory.reify.ing))
+
+## RLM training
+
+### Shared references
+- [RLM training overview, shared concepts, runtime environment, and checks](RLM-training/README.md)
+- [Checkpoints, durability, 90% milestones, and resume contracts](RLM-training/CHECKPOINTS_AND_RESUME.md)
+- [Evaluation and generation (`rlm_eval`, `rlm_sample`, `rlm_chat_eval`)](RLM-training/EVALUATION_AND_GENERATION.md)
+
+### Pretraining
+- [Pretraining settings, worked 4-cycle budgets, CLI options, and operator profiling](RLM-training/pretrain/PRETRAIN_SETTINGS.md)
+- [Long documents in pretraining: BOS best-fit buffer clogging and `crop_long_documents`](RLM-training/pretrain/LONG_DOCUMENTS.md)
+- [Pretraining document lengths and memory boundaries](RLM-training/pretrain/DOCUMENT_BOUNDARIES.md)
+- [H100 pretraining on 1, 2, or 4 GPUs](RLM-training/pretrain/h100/H100_RLM.md)
+- [DGX Spark RLM pretraining guide](RLM-training/pretrain/spark/SPARK_RLM.md) and [dated Spark pretraining experiments](RLM-training/pretrain/spark/SPARK_EXPERIMENTS.md)
+
+### Supervised fine-tuning (SFT)
+- [SFT settings, CLI options, single-pass uniform interleaving, and logged metrics](RLM-training/SFT/SFT_SETTINGS.md)
+- [Long conversations in SFT: mixture census, `4/12/24` mixing, and uniform epoch planning](RLM-training/SFT/LONG_CONVERSATIONS.md)
+- [SFT loss weighting: `global-token`, `group-token`, `microbatch`, and Nov 29 follow-up](RLM-training/SFT/LOSS_WEIGHTING.md)
+- [SFT code audit and instability analysis](RLM-training/SFT/SFT_AUDIT_AND_INSTABILITY_ANALYSIS.md)
+- [SFT experiments TODO and measurement protocol](RLM-training/SFT/EXPERIMENTS_TODO.md)
+- [H100 SFT usage and completed baselines](RLM-training/SFT/h100/H100_SFT.md)
+- [DGX Spark SFT speed/memory benchmarks](RLM-training/SFT/spark/SPARK_SFT.md) and [`ARC-Easy` & `HumanEval` answer analysis](RLM-training/SFT/spark/ARC_EASY_HUMANEVAL_ANALYSIS.md)
+
+## Base NanoChat on DGX Spark
+
+- [Six-layer demo and smoke tests](spark-training/SPARK.md)
+- [D24 training and final evaluation results](spark-training/SPARK_D24.md)
 
 ## Shared references
 
-- [RLM training settings: episodes, token budgets, CLI options, and runtime environment](RLM_TRAINING_SETTINGS.md)
-- [RLM model profiles: required explicit selection, fields, and checkpoint copies](../model_profiles/README.md)
+- [RLM model profiles: bundled profiles, seven-field spec, and validation](../model_profiles/README.md)
 - [Plot NanoChat and RLM training curves](../.agents/skills/plot-nanochat-training/SKILL.md), a project-local skill with optional original NanoChat comparisons.
 - [Project storage](PROJECT_STORAGE.md)
 - [Development log](LOG.md)

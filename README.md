@@ -130,9 +130,9 @@ The important thing to note is that nanochat is written and configured around on
 
 For a single-GPU DGX Spark version of the small demo, including a smoke test, see [DGX Spark small experiments](dev/spark-training/SPARK.md).
 For the complete d24 pipeline with an 80 GB CUDA allocator limit, checkpoint recovery, and full evaluations, see [DGX Spark d24 training](dev/spark-training/SPARK_D24.md).
-For recurrent latent memory pretraining, memory probes, and memory-aware evaluation and sampling, see [DGX Spark RLM](dev/spark-training/SPARK_RLM.md).
-See the [RLM proposal](https://github.com/ifsheldon/recurrent-latent-memory) and [interactive memory-cycle illustration](https://recurrent-latent-memory.reify.ing) for the architecture's background.
-For pretraining on 1, 2, or 4 H100 80 GB or H100 NVL 94 GB GPUs on one host, with a compact embedding checkpoint, ordered capacity probes, automatic attention benchmarking, and resume across GPU counts, see the [H100 RLM guide](dev/h100-training/H100_RLM.md).
+For recurrent latent memory pretraining, memory probes, and memory-aware evaluation and sampling, see [DGX Spark RLM](dev/RLM-training/pretrain/spark/SPARK_RLM.md) and the [RLM training guides](dev/RLM-training/README.md).
+See the [RLM design](dev/RLM-architecture/RLM_DESIGN.md), the [local proposal repository](dev/RLM-architecture/recurrent-latent-memory/README.md) ([GitHub](https://github.com/ifsheldon/recurrent-latent-memory)), and [interactive memory-cycle illustration](https://recurrent-latent-memory.reify.ing) for the architecture's background.
+For pretraining on 1, 2, or 4 H100 80 GB or H100 NVL 94 GB GPUs on one host, with a compact embedding checkpoint, ordered capacity probes, automatic attention benchmarking, and resume across GPU counts, see the [H100 RLM guide](dev/RLM-training/pretrain/h100/H100_RLM.md).
 The launcher requires `--num-gpus {1,2,4}` for fresh runs and resume.
 
 SFT packs complete conversations when possible and truncates the shortest oversized conversation only when none fits an empty row.
@@ -175,10 +175,10 @@ Note: `float16` training automatically enables a `GradScaler` in `base_train.py`
 
 ## Guides
 
-See the [development documentation index](dev/README.md) for hardware-specific training guides and RLM design documents.
+See the [development documentation index](dev/README.md) for hardware-specific training guides, SFT documentation, and RLM design documents.
 RLM training and the H100 launcher require `--model-profile PATH` on every invocation, including resume, to configure architecture through [JSONC model profiles](model_profiles/README.md).
 There is no default profile; `model_profiles/rlm-d24-c1023-m512.jsonc` is a bundled reference example, and resume can explicitly select the copy saved with checkpoints.
-The [RLM training settings reference](dev/RLM_TRAINING_SETTINGS.md) explains `--total-batch-token-size`, episodes, accumulation, and the training options; the token budget is required for every direct-trainer invocation and every fresh H100 launch.
+The [RLM pretraining settings reference](dev/RLM-training/pretrain/PRETRAIN_SETTINGS.md) explains `--total-batch-token-size`, episodes, accumulation, and the training options; the token budget is required for every direct-trainer invocation and every fresh H100 launch.
 
 I've published a number of guides that might contain helpful information, most recent to least recent:
 

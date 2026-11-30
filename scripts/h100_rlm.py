@@ -1,7 +1,7 @@
 """Prepare, capacity-test, and launch RLM profiles on 1, 2, or 4 H100s.
 
 Use runs/runh100_rlm.sh to install the locked environment first.
-See dev/h100-training/H100_RLM.md for the asset bundle, resource requirements, and recovery.
+See dev/RLM-training/pretrain/h100/H100_RLM.md for the asset bundle, resource requirements, and recovery.
 The global token budget counts real-text targets per optimizer update across all
 GPUs and accumulation steps, excluding additional EOM predictions and memory/summary positions.
 """

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # H100 preparation, ordered capacity probes, and training on --num-gpus {1,2,4}.
-# See dev/h100-training/H100_RLM.md.
+# See dev/RLM-training/pretrain/h100/H100_RLM.md.
 set -euo pipefail
 caller_pwd="$(pwd -P)"
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -19,7 +19,7 @@ RLM reuses a GPT backbone across bounded text chunks and passes learned memory b
 | `model_profiles/` | Commented JSONC RLM architecture profiles and their schema/usage guide; `rlm-d24-c1023-m512.jsonc` is a reference profile selected explicitly. |
 | `tasks/` | Task datasets and evaluation adapters, including ARC, GSM8K, HumanEval, MMLU, and SmolTalk. |
 | `tests/` | Pytest coverage for models, data loading, training, checkpoints, resource limits, and launchers. |
-| `dev/` | Documentation index and shared references. `spark-training/` and `h100-training/` hold training guides and experiment records. `RLM-architecture/` holds model design and architectural analysis. |
+| `dev/` | Documentation index and shared references. `RLM-architecture/` holds pure RLM architecture design and the `recurrent-latent-memory` submodule; `RLM-training/` holds shared, pretraining, SFT, and host-specific (`h100/`, `spark/`) RLM training docs; `spark-training/` holds base NanoChat DGX Spark guides. |
 | `assets/h100-seed/` | Supplied H100 initialization embedding and tokenizer; binaries use Git LFS, with checksums in `manifest.json`. |
 | `training_run/` | Ignored run outputs: checkpoints, tokenizers, logs, reports, and caches; the default run is `pretrain-1`. |
 | `datasets/` | Ignored shared downloads for pretraining, task datasets, and evaluation. |
@@ -30,26 +30,26 @@ RLM reuses a GPT backbone across bounded text chunks and passes learned memory b
 
 - `nanochat/gpt.py` defines the base transformer; `nanochat/rlm.py` defines the recurrent model.
 - `nanochat/model_profile.py` validates the seven-field RLM JSONC architecture and preserves the original document beside checkpoints; every invocation, including resume, requires an explicit profile path.
-- `nanochat/tokenizer.py`, `dataset.py`, and `dataloader.py` handle tokenization and pretraining data; `sft_dataloader.py` handles conversation packing.
+- `nanochat/sft_dataloader.py` handles conversation packing, including single-pass uniform full-budget epoch planning (`plan_sft_epoch` / `render_sft_planned_updates`) and non-wrapping mixed validation; `dataloader.py` handles pretraining tokenization/loading with `crop_long_documents=True` and global row-group sharding.
 - `nanochat/optim.py` implements optimizers; `training_runtime.py` provides shared training resource checks; `paths.py` resolves run, dataset, and cache locations.
 - `nanochat/rlm_distributed.py` coordinates workers; `optim_checkpoint.py` partitions portable optimizer state; `rlm_distributed_checkpoint.py` gathers worker snapshots for coordinator publication.
-- `nanochat/rlm_training.py` implements recurrent training; the other `rlm_*.py` modules separate data handling, initialization, freezing policy, capacity probes, inference, and checkpoints.
-- `nanochat/rlm_sft.py` implements assistant-only recurrent SFT loss, mixed-episode updates, and evaluation; `nanochat/sft_training.py` validates the explicit loss-weighting choice and tracks progress/schedules.
-- `scripts/rlm_sft.py` fine-tunes a pretraining checkpoint in one process with required `--episode-mix` and `--loss-weighting {global-token,group-token,microbatch}` (`global-token` is the recommended default, still required explicitly); `group-token` requires explicit `--group-loss-weights`, and one complete mix must match the inherited or explicit `--total-batch-size` text-position budget.
+- `nanochat/rlm_training.py` implements recurrent training; the other `rlm_*.py` modules separate data handling, initialization, freezing policy, capacity probes, inference, and checkpoints (including unified checkpoint selection and durability/retention journals).
+- `nanochat/rlm_sft.py` implements assistant-only recurrent SFT loss, planned/mixed-episode updates, and evaluation; `nanochat/sft_training.py` validates the explicit loss-weighting choice and tracks progress/schedules.
+- `scripts/rlm_sft.py` fine-tunes a pretraining checkpoint in one process with required `--episode-mix` and `--loss-weighting {global-token,group-token,microbatch}` (`global-token` is the recommended default, still required explicitly); `group-token` requires explicit `--group-loss-weights`, and one complete mix defines the target allocated text-position budget for `--total-batch-size`.
 - `scripts/base_train.py`, `chat_sft.py` (with required `--crop-long-conversations` / `--no-crop-long-conversations`), and `chat_rl.py` drive the base-model and chat training stages.
 - `scripts/rlm_train.py`, `rlm_eval.py`, `rlm_chat_eval.py`, and `rlm_sample.py` expose recurrent training, memory-control and ChatCORE evaluation, and generation; the trainer requires `--model-profile PATH` and `--total-batch-token-size` for every mode, including resume.
 - `scripts/h100_rlm.py` orchestrates the H100 workflow with required `--num-gpus {1,2,4}` and `--model-profile PATH`, including portable resume across those GPU counts; fresh runs require `--total-batch-token-size`, and resume restores the saved budget or accepts an explicit matching value.
 
 ## Workflow guides
 
-- [RLM training settings](dev/RLM_TRAINING_SETTINGS.md): episode and token-budget definitions, all trainer/launcher options, optimizer schedules, and runtime environment.
-- [RLM model profiles](model_profiles/README.md): architecture fields, `--model-profile`, and checkpoint/resume behavior.
-- [H100 pretraining](dev/h100-training/H100_RLM.md): run, monitor, and resume using the supplied files.
-- [Spark RLM training](dev/spark-training/SPARK_RLM.md): training, evaluation, and measured results.
-- [RLM design](dev/RLM-architecture/RLM_DESIGN.md) and [memory-boundary analysis](dev/RLM-architecture/SPARK_RLM_DOCUMENT_BOUNDARIES.md): terminology (document, episode, chunk, cycle, handoff), architecture, and supporting research.
-- [Long documents and conversations](dev/RLM-architecture/RLM_LONG_DOCUMENTS.md): how the pretraining and SFT packers treat text longer than an episode, and the resulting decisions.
-- [SFT loss weighting](dev/RLM-architecture/RLM_SFT_LOSS_WEIGHTING.md): the two implemented objectives, measured weighting tradeoffs, and remaining model-quality comparison.
-- [Development documentation index](dev/README.md) for hardware-specific workflows and experiment records.
+- [RLM design](dev/RLM-architecture/RLM_DESIGN.md) and [`recurrent-latent-memory`](dev/RLM-architecture/recurrent-latent-memory/README.md): terminology (document, episode, chunk, cycle, handoff), pure architecture, `<EOM>` readout, inference contract, and RMT comparison.
+- [RLM model profiles](model_profiles/README.md): seven-field profile specification, bundled profiles, and validation rules.
+- [RLM training index](dev/RLM-training/README.md) and [Checkpoints and resume](dev/RLM-training/CHECKPOINTS_AND_RESUME.md): shared RLM training concepts, runtime environment, durability/milestone contracts, and resume rules.
+- [Pretraining settings](dev/RLM-training/pretrain/PRETRAIN_SETTINGS.md), [H100 pretraining](dev/RLM-training/pretrain/h100/H100_RLM.md), and [Spark pretraining](dev/RLM-training/pretrain/spark/SPARK_RLM.md): token-budget equations, worked 4-cycle budgets, trainer/launcher options, and Spark/H100 workflows.
+- [Long documents](dev/RLM-training/pretrain/LONG_DOCUMENTS.md) and [document boundaries](dev/RLM-training/pretrain/DOCUMENT_BOUNDARIES.md): pretraining packer behavior, ClimbMix length census, and boundary analysis.
+- [SFT settings](dev/RLM-training/SFT/SFT_SETTINGS.md), [Long conversations](dev/RLM-training/SFT/LONG_CONVERSATIONS.md), and [SFT loss weighting](dev/RLM-training/SFT/LOSS_WEIGHTING.md): single-pass uniform interleaving, the three implemented objectives (`global-token`, `group-token`, `microbatch`), Nov 29 empirical follow-up, and host/experiment docs under `dev/RLM-training/SFT/`.
+- [Evaluation and generation](dev/RLM-training/EVALUATION_AND_GENERATION.md): memory-ablation eval (`rlm_eval`), generation (`rlm_sample`), and ChatCORE eval (`rlm_chat_eval`).
+- [Development documentation index](dev/README.md) for all hardware-specific workflows and experiment records.
 - [Spark d24](dev/spark-training/SPARK_D24.md) and [small Spark experiments](dev/spark-training/SPARK.md): base-model workflows.
 - [Project storage](dev/PROJECT_STORAGE.md): artifact locations, dataset sharing, and path overrides.
 - [README](README.md): broader project background and the original training pipelines.

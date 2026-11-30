@@ -7,7 +7,7 @@ count, episodes per device batch, cycles per episode, and profile text_length.
 
 NANOCHAT_RUN_NAME selects training_run/<name>; NANOCHAT_BASE_DIR overrides that
 artifact root, including its tokenizer. Shared data uses NANOCHAT_DATASETS_DIR.
-Training output defaults to <run>/train. See dev/spark-training/SPARK_RLM.md for contracts.
+Training output defaults to <run>/train. See dev/RLM-training/pretrain/PRETRAIN_SETTINGS.md and dev/RLM-training/CHECKPOINTS_AND_RESUME.md for contracts.
 """
 
 import argparse

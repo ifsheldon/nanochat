@@ -1,15 +1,15 @@
 # Side-by-Side Answer & Failure Analysis: `ARC-Easy` and `HumanEval`
 
 Recorded on November 18, 2026.
-Related tracking: [Issue #1 (Evaluation of SFT checkpoints)](https://github.com/ifsheldon/nanochat/issues/1), [Issue #2 (Uncropped best-fit buffering)](https://github.com/ifsheldon/nanochat/issues/2), [`SPARK_D24.md`](SPARK_D24.md), [`SPARK_RLM.md`](SPARK_RLM.md), and [`RLM_LONG_DOCUMENTS.md`](../RLM-architecture/RLM_LONG_DOCUMENTS.md).
+Related tracking: [Issue #1 (Evaluation of SFT checkpoints)](https://github.com/ifsheldon/nanochat/issues/1), [Issue #2 (Uncropped best-fit buffering)](https://github.com/ifsheldon/nanochat/issues/2), [`SPARK_D24.md`](../../../spark-training/SPARK_D24.md), [`SPARK_RLM.md`](../../pretrain/spark/SPARK_RLM.md), and [`LONG_CONVERSATIONS.md`](../LONG_CONVERSATIONS.md).
 
-This report inspects the actual predictions, logit distributions, and generated completions of **Base `spark-d24` SFT (`step 574`)** ([`scripts/chat_eval.py`](../../scripts/chat_eval.py)) and **RLM `nanochat-rlm` SFT (`step 504`)** ([`scripts/rlm_chat_eval.py`](../../scripts/rlm_chat_eval.py)) across all **2,376 `ARC-Easy`** test questions and all **164 `HumanEval`** test problems.
+This report inspects the actual predictions, logit distributions, and generated completions of **Base `spark-d24` SFT (`step 574`)** ([`scripts/chat_eval.py`](../../../../scripts/chat_eval.py)) and **RLM `nanochat-rlm` SFT (`step 504`)** ([`scripts/rlm_chat_eval.py`](../../../../scripts/rlm_chat_eval.py)) across all **2,376 `ARC-Easy`** test questions and all **164 `HumanEval`** test problems.
 On the other ChatCORE tasks, Base led RLM by 0.25 percentage points on ARC-Challenge, 1.50 on MMLU, and 0.23 on GSM8K.
 
 > [!NOTE]
 > **Both checkpoints predate the [Issue #2](https://github.com/ifsheldon/nanochat/issues/2) data-loader fixes:** `spark-d24` and `rlm-exps/nanochat-rlm` (`pretrain-2`, SFT started Nov 4, 2026) were **both** trained with the original uncropped best-fit packers in pretraining (`dataloader.py` before `cac87dc`) and SFT (`sft_data_loader_bos_bestfit` in `sft_dataloader.py` before `a9647d4` / `db62a3e`). The fixed rows held `2,048` text tokens for Base and `4,092` for RLM.
 > Both SFT runs targeted one epoch of the same `SmolTalk + MMLU×3 + GSM8K×4` mixture.
-> They also differed in architecture and training settings, so this checkpoint comparison cannot isolate the effect of packing, update count, or recurrent memory. [Training audit](../RLM-architecture/RLM_TRAINING_AUDIT_AND_SFT_ANALYSIS.md)
+> They also differed in architecture and training settings, so this checkpoint comparison cannot isolate the effect of packing, update count, or recurrent memory. [Training audit](../SFT_AUDIT_AND_INSTABILITY_ANALYSIS.md)
 
 ---
 

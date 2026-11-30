@@ -1,8 +1,8 @@
 # Pretraining document lengths and RLM memory boundaries
 
 Measured on October 8, 2026.
-The packed-boundary measurements below use the original 1024-token chunks without `<EOM>`; they have not been rerun for the current 1023-token layout.
-The separate full-corpus document-length census is independent of that recurrent layout.
+The packed-boundary measurements below use the original 1024-token chunks without `<EOM>`; they have not been rerun for the current 1023-token layout or `crop_long_documents=True` default (see [Long documents in RLM pretraining](LONG_DOCUMENTS.md)).
+The separate full-corpus document-length census is independent of the recurrent layout.
 
 An exact census of all **14,386,176 documents in the 170 cached training shards** found that **8.894% exceed 1,024 content tokens**.
 Those documents contain **35.05% of the corpus's content tokens**.
@@ -84,7 +84,7 @@ The packed-loader analysis below measures the retained targets occurring after a
 
 ## Packed-loader configuration and scope
 
-The boundary analysis ran the actual [BOS best-fit loader](../../nanochat/dataloader.py) on CPU, using the existing tokenizer and cached training corpus under `~/.cache/nanochat/spark-d24`.
+The boundary analysis ran the actual [BOS best-fit loader](../../../nanochat/dataloader.py) on CPU, using the existing tokenizer and cached training corpus under `~/.cache/nanochat/spark-d24`.
 It did not train a model or modify the training data.
 
 | Setting | Value |
@@ -219,4 +219,4 @@ The packed-loader measurements cover only text retained by the current loader.
 When a document is cropped to finish a row, its remaining tail is discarded rather than continued into another episode.
 The boundary analysis does not count hypothetical predictions on those discarded tails or infer useful retention from boundary placement alone.
 
-For the model and training workflow, see [Recurrent latent memory on DGX Spark](../spark-training/SPARK_RLM.md).
+For the Spark RLM workflow and dated pilot records, see [Spark RLM pretraining](spark/SPARK_RLM.md) and [Spark pretraining experiments](spark/SPARK_EXPERIMENTS.md).

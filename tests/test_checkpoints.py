@@ -15,6 +15,7 @@ from nanochat.checkpoint_manager import (
     find_last_step,
     load_checkpoint,
     load_optimizer_state,
+    prune_old_checkpoints,
     save_checkpoint,
 )
 
@@ -256,3 +257,23 @@ def test_concurrent_same_step_writers_serialize_under_directory_lock(tmp_path, m
     model_data, optim_data, meta_data = load_checkpoint(tmp_path, 1, "cpu", load_optimizer=True)
     assert model_data["w"].item() == optim_data["m"].item() == float(meta_data["gen"])
     assert meta_data["gen"] in (10, 20)
+
+
+def test_prune_old_checkpoints_keeps_newest_and_all_ranks(tmp_path):
+    for step in (100, 200, 300, 400, 500):
+        for rank in (0, 1):
+            save_checkpoint(tmp_path, step, {"w": torch.ones(2)}, {"m": torch.zeros(2)}, {"step": step}, rank=rank)
+    (tmp_path / "unrelated.txt").write_text("keep me")
+
+    assert prune_old_checkpoints(tmp_path, 2) == [100, 200, 300]
+
+    remaining = sorted(path.name for path in tmp_path.iterdir())
+    assert remaining == sorted([
+        "meta_000400.json", "model_000400.pt", "optim_000400_rank0.pt", "optim_000400_rank1.pt",
+        "meta_000500.json", "model_000500.pt", "optim_000500_rank0.pt", "optim_000500_rank1.pt",
+        "unrelated.txt",
+    ])
+    assert find_last_step(tmp_path, load_optimizer=True) == 500
+    assert prune_old_checkpoints(tmp_path, 2) == []
+    with pytest.raises(ValueError):
+        prune_old_checkpoints(tmp_path, 0)

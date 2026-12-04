@@ -33,7 +33,7 @@ from nanochat.gpt import GPT, GPTConfig, Linear
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
-from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint, load_checkpoint_metadata
+from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint, load_checkpoint_metadata, prune_old_checkpoints
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.training_runtime import check_training_memory, require_finite_loss
@@ -80,6 +80,7 @@ parser.add_argument("--core-metric-every", type=int, default=2000, help="evaluat
 parser.add_argument("--core-metric-max-per-task", type=int, default=500, help="examples per task for CORE metric")
 parser.add_argument("--sample-every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
 parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
+parser.add_argument("--keep-checkpoints", type=int, default=-1, help="keep only the newest N saved checkpoints (-1 = keep all)")
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 parser.add_argument("--stop-after-step", type=int, default=-1, help="save and pause at this completed update without changing the training horizon")
@@ -529,6 +530,8 @@ while True:
             },
             rank=ddp_rank,
         )
+        if master_process and args.keep_checkpoints > 0:
+            prune_old_checkpoints(checkpoint_dir, args.keep_checkpoints)
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
     if last_step or pausing:

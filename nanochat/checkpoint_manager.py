@@ -266,6 +266,29 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data,
                 os.close(dir_fd)
 
 
+def prune_old_checkpoints(checkpoint_dir, keep_last):
+    """Delete all but the newest keep_last published checkpoints; returns removed steps.
+
+    A checkpoint counts as published once its meta_*.json exists. Metadata is
+    removed first so a partially deleted set is never mistaken for a complete one.
+    Optimizer files of every rank are removed. Call from rank 0 after save_checkpoint
+    returns, which already synchronizes all ranks' writes.
+    """
+    if type(keep_last) is not int or keep_last <= 0:
+        raise ValueError("keep_last must be a positive integer")
+    root = Path(checkpoint_dir)
+    steps = sorted(int(path.stem.split("_")[1]) for path in root.glob("meta_[0-9]*.json"))
+    removed = []
+    for step in steps[:-keep_last]:
+        (root / f"meta_{step:06d}.json").unlink(missing_ok=True)
+        for path in list(root.glob(f"model_{step:06d}.pt")) + list(root.glob(f"optim_{step:06d}_rank*.pt")):
+            path.unlink(missing_ok=True)
+        removed.append(step)
+    if removed:
+        logger.info(f"Removed {len(removed)} old checkpoint(s), keeping the newest {keep_last}: {root}")
+    return removed
+
+
 def _load_checkpoint_pinned(
     checkpoint_dir,
     step,

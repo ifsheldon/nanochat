@@ -12,7 +12,7 @@ from nanochat.sft_dataloader import (
     SFTDataState, RenderedSFTUpdate, parse_episode_mix, plan_sft_epoch,
     render_sft_planned_updates, sft_mixed_episode_loader,
 )
-from nanochat.rlm_sft import eom_supervision, evaluate_sft_loss, sft_episode_loss, sft_update
+from nanochat.rlm_sft import clip_gradient_norm, eom_supervision, evaluate_sft_loss, sft_episode_loss, sft_update
 
 
 TEXT = 4
@@ -485,3 +485,42 @@ def test_sft_episode_loss_and_evaluate_sft_loss_guard_zero_targets_nonfinite_and
     )
     with pytest.raises(ValueError, match="shortfall: 2"):
         evaluate_sft_loss(model.forward_cycle, val_loader, 4, TEXT)
+
+
+def test_gradient_norm_is_reported_and_capped_before_the_optimizer_step():
+    inputs, targets, _ = episode()
+
+    def run(max_grad_norm):
+        model = small_model()
+
+        def loader():
+            while True:
+                yield inputs.clone(), targets.clone(), {}
+
+        optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
+        before = [parameter.detach().clone() for parameter in model.parameters()]
+        metrics, _ = sft_update(
+            model, model.forward_cycle, optimizer, loader(), 0,
+            episode_mix=parse_episode_mix('3x2:2'), loss_config=configured_loss('microbatch', cycles=(3,)),
+            max_grad_norm=max_grad_norm,
+        )
+        # With plain SGD at lr 1 the parameter change is the gradient that was applied.
+        applied = torch.sqrt(sum((new.detach() - old).pow(2).sum() for old, new in zip(before, model.parameters())))
+        return metrics["grad_norm"], applied.item()
+
+    norm, applied = run(None)
+    assert norm > 0 and applied == pytest.approx(norm, rel=1e-4)
+
+    capped_norm, capped_applied = run(norm / 4)
+    assert capped_norm == pytest.approx(norm, rel=1e-6)  # reported before clipping
+    assert capped_applied == pytest.approx(norm / 4, rel=1e-4)
+
+    loose_norm, loose_applied = run(norm * 4)
+    assert loose_applied == pytest.approx(applied, rel=1e-6)  # a cap above the norm changes nothing
+
+
+def test_gradient_norm_survives_values_whose_squares_overflow_float32():
+    model = torch.nn.Linear(2, 1, bias=False)
+    model.weight.grad = torch.tensor([[3e30, 4e30]])
+    assert clip_gradient_norm(model, max_norm=1.0) == pytest.approx(5e30, rel=1e-6)
+    assert torch.allclose(model.weight.grad, torch.tensor([[0.6, 0.8]]))

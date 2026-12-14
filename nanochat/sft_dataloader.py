@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import itertools
 import math
+import random
 import re
 from types import MappingProxyType
 
@@ -495,9 +496,15 @@ def _has_positive_loss_weight(microbatches: list[PlannedMicrobatch], loss_config
 
 def plan_sft_epoch(
     dataset, tokenizer, text_length: int, episode_mix, total_batch_size: int,
-    loss_config=None, rank: int = 0, world_size: int = 1,
+    loss_config=None, rank: int = 0, world_size: int = 1, shuffle_seed: int | None = None,
 ) -> SFTEpochPlan:
-    """Scan the dataset once and build a uniformly interleaved full-budget epoch plan."""
+    """Scan the dataset once and build a uniformly interleaved full-budget epoch plan.
+
+    Best-fit packing builds rows from the longest conversations down to the
+    shortest, so build order is a length ordering. With shuffle_seed, rows are
+    shuffled within each episode shape before they are grouped into
+    microbatches, so every update draws an even mix of conversation lengths.
+    """
     if text_length < 1 or total_batch_size < 1:
         raise ValueError("SFT text length and total batch size must be positive")
     if world_size < 1 or not 0 <= rank < world_size:
@@ -556,6 +563,10 @@ def plan_sft_epoch(
             surplus_rows[level].append(row)
 
     all_rows = [base_rows[level] + surplus_rows[level] for level in range(len(shapes))]
+    if shuffle_seed is not None:
+        rng = random.Random(shuffle_seed)
+        for rows in all_rows:
+            rng.shuffle(rows)
     microbatches_by_level = [
         _chunk_and_pad_microbatches(all_rows[level], shape, text_length)
         for level, shape in enumerate(shapes)

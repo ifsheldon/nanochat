@@ -453,3 +453,38 @@ def test_streaming_loader_bounded_reads_and_non_wrapping_validation():
     with pytest.raises(StopIteration):
         next(val_loader)
     assert reads["count"] == 3
+
+
+def test_planned_epoch_row_shuffle_mixes_lengths_without_changing_what_is_packed():
+    # Many one-per-row long conversations and many tiny ones that pack several per row.
+    longs = [conversation(16, start=100 + i * 20) for i in range(48)]
+    tiny = [conversation(4, start=5000 + i * 10) for i in range(192)]
+    filler = [conversation(40, start=9000 + i * 50) for i in range(6)]
+    dataset = [*longs, *tiny, *filler]
+    mix = parse_episode_mix("4x2:4,12x1:1")
+    text_length = 4
+    budget = episode_mix_chunks(mix) * text_length
+
+    def conversations_per_update(plan):
+        return [sum(len(row) for mb in u.microbatches for row in mb.rows) for u in plan.updates]
+
+    packed = plan_sft_epoch(dataset, TokenizedConversations(), text_length, mix, budget)
+    shuffled = plan_sft_epoch(dataset, TokenizedConversations(), text_length, mix, budget, shuffle_seed=42)
+    again = plan_sft_epoch(dataset, TokenizedConversations(), text_length, mix, budget, shuffle_seed=42)
+
+    rows = lambda plan: sorted(row for u in plan.updates for mb in u.microbatches for row in mb.rows)
+    assert rows(shuffled) == rows(packed)  # same rows, every conversation still used once
+    assert shuffled.updates == again.updates  # deterministic for a seed
+    assert shuffled.updates != packed.updates
+    assert shuffled.active_updates == packed.active_updates
+    assert [u.allocated_text_positions for u in shuffled.updates] == [u.allocated_text_positions for u in packed.updates]
+
+    # Packing order front-loads the long conversations: the last quarter of
+    # updates holds several times more conversations than the first quarter.
+    def last_to_first_quarter(plan):
+        counts = conversations_per_update(plan)
+        quarter = len(counts) // 4
+        return sum(counts[-quarter:]) / sum(counts[:quarter])
+
+    assert last_to_first_quarter(packed) > 2.0
+    assert 0.6 < last_to_first_quarter(shuffled) < 1.6

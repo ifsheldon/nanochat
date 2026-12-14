@@ -102,8 +102,33 @@ def _group_metrics(cycle_sums, cycle_counts, group_targets):
     return groups
 
 
-def sft_update(model, forward_cycle, optimizer, loader, step, *, episode_mix, loss_config: SFTLossConfig, planned_update=None):
-    """Stage one mix or planned update on CPU, then backpropagate one episode microbatch at a time."""
+@torch.no_grad()
+def clip_gradient_norm(model, max_norm=None):
+    """Return the global gradient norm, scaling every gradient down to max_norm when it is larger.
+
+    One read pass over the accumulated update gradient; gradients are written
+    only on the updates that exceed the cap. Squares are summed in float64 so a
+    huge but finite bfloat16 or float32 gradient cannot overflow to infinity,
+    which would turn the scale factor into zero.
+    """
+    grads = [parameter.grad for parameter in model.parameters() if parameter.grad is not None]
+    norm = torch.linalg.vector_norm(
+        torch.stack([torch.linalg.vector_norm(grad, dtype=torch.float64) for grad in grads])
+    ).item()
+    if max_norm is not None and norm > max_norm:
+        scale = max_norm / norm
+        for grad in grads:
+            grad.mul_(scale)
+    return norm
+
+
+def sft_update(model, forward_cycle, optimizer, loader, step, *, episode_mix, loss_config: SFTLossConfig,
+               planned_update=None, max_grad_norm=None):
+    """Stage one mix or planned update on CPU, then backpropagate one episode microbatch at a time.
+
+    The accumulated gradient's global norm is reported as grad_norm (measured
+    before clipping) and capped at max_grad_norm when one is given.
+    """
     text_length = model.config.text_length
     device = model.get_device()
     if not episode_mix:
@@ -189,6 +214,7 @@ def sft_update(model, forward_cycle, optimizer, loader, step, *, episode_mix, lo
             model, step,
             frozen_parameter=summary_param if freeze_summary else None,
         )
+        grad_norm = clip_gradient_norm(model, max_grad_norm)
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
         require_finite_state(model, optimizer, step)
@@ -206,6 +232,7 @@ def sft_update(model, forward_cycle, optimizer, loader, step, *, episode_mix, lo
         "token_loss": (total_sum / total_count).item(),
         "episode_groups": _group_metrics(cycle_sums, cycle_counts, group_targets),
         "supervised_targets": int(total_count.item()),
+        "grad_norm": grad_norm,
         "duration_seconds": elapsed,
     }, data_state
 

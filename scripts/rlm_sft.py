@@ -42,6 +42,12 @@ def parse_args(argv=None):
     parser.add_argument("--matrix-lr", type=float, default=None, help="default: inherit from pretraining")
     parser.add_argument("--scalar-lr", type=float, default=None, help="default: inherit from pretraining")
     parser.add_argument("--init-lr-frac", type=float, default=0.8, help="initial LR as fraction of the pretraining base LR")
+    parser.add_argument("--shuffle-rows", action="store_true",
+                        help="shuffle packed rows within each episode shape (seeded by --seed) so every update "
+                             "mixes conversation lengths; default keeps packing order, longest conversations first")
+    parser.add_argument("--max-grad-norm", type=float, default=None,
+                        help="cap on each update's global gradient norm (default: no cap); "
+                             "the uncapped norm is logged as grad_norm either way")
     parser.add_argument("--warmup-ratio", type=float, default=0.0)
     parser.add_argument("--warmdown-ratio", type=float, default=0.5)
     parser.add_argument("--final-lr-frac", type=float, default=0.0)
@@ -83,6 +89,8 @@ def parse_args(argv=None):
             parser.error(f"--{name.replace('_', '-')} must be finite and nonnegative")
     if not math.isfinite(args.init_lr_frac) or not 0 < args.init_lr_frac <= 1:
         parser.error("--init-lr-frac must be in (0, 1]")
+    if args.max_grad_norm is not None and (not math.isfinite(args.max_grad_norm) or args.max_grad_norm <= 0):
+        parser.error("--max-grad-norm must be finite and positive")
     for name in ("warmup_ratio", "warmdown_ratio", "final_lr_frac"):
         if not math.isfinite(getattr(args, name)):
             parser.error(f"--{name.replace('_', '-')} must be finite")
@@ -198,7 +206,7 @@ def run(args):
 
     plan = plan_sft_epoch(
         train_dataset, tokenizer, text_length, args.episode_mix, args.total_batch_size,
-        loss_config=args.loss_config,
+        loss_config=args.loss_config, shuffle_seed=args.seed if args.shuffle_rows else None,
     )
     plan_summary = {
         "eligible_conversations": plan.eligible_conversations,
@@ -309,7 +317,7 @@ def run(args):
         metrics, data_state = sft_update(
             model, forward_cycle, optimizer, None, step,
             episode_mix=args.episode_mix, loss_config=args.loss_config,
-            planned_update=planned_update,
+            planned_update=planned_update, max_grad_norm=args.max_grad_norm,
         )
         progress.complete_update(data_state)
         step = progress.step

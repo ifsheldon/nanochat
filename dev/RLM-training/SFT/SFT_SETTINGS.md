@@ -19,6 +19,8 @@ Run `uv run --no-sync python -m scripts.rlm_sft --help` to inspect the current C
 | `--load-optimizer {0,1}` | `1` | Warm-start AdamW/Muon optimizer moments from the pretraining checkpoint (`0` starts fresh moments, `1` loads them; Muon `weight_decay` is reset to `0.0`) |
 | `--embedding-lr`, `--unembedding-lr`, `--matrix-lr`, `--scalar-lr` | Inherit unscaled values from pretraining `training_config` | Unscaled base LRs (matching `scripts/chat_sft.py`, without pretraining's `sqrt(B / 524288)` multiplier); multiplied by `--init-lr-frac` at setup |
 | `--init-lr-frac` | `0.8` | Initial LR multiplier in `(0, 1]` |
+| `--max-grad-norm` | unset (no cap) | Caps each update's global gradient norm, measured over the whole accumulated update; the uncapped norm is logged as `grad_norm` in `updates.jsonl` either way |
+| `--shuffle-rows` | off | Shuffles the packed rows within each episode shape, seeded by `--seed`, so every update mixes conversation lengths. Off keeps packing order, which runs from the longest conversations to the shortest over an epoch |
 | `--warmup-ratio` | `0.0` | Linear warmup fraction in `[0, 1]` (`warmup_ratio + warmdown_ratio <= 1`) |
 | `--warmdown-ratio` | `0.5` | Linear warmdown fraction toward `--final-lr-frac` in `[0, 1]` |
 | `--final-lr-frac` | `0.0` | Final LR fraction at end of progress in `[0, 1]` |

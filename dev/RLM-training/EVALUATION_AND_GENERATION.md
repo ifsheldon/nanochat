@@ -56,3 +56,21 @@ Evaluation mechanics:
 
 - **Categorical tasks** (`ARC-Easy`, `ARC-Challenge`, `MMLU`): group prompts by complete chunk count (`len // text_length`), consolidate full prompt chunks without padding via `forward_cycle(..., write_memory=True)`, and read choice-letter logits from the final `[memory][<EOM>][remainder]` position (or `[memory][<EOM>]` when prompt length is an exact multiple of `text_length`).
 - **Generative tasks** (`GSM8K`, `HumanEval`): use `RLMEngine` with intra-chunk `KVCache`, calculator tool state, and recurrent `text_length` rollover. `RustBPETokenizer.render_for_completion` ([`nanochat/tokenizer.py`](../../nanochat/tokenizer.py)) defaults to `max_tokens=None` so multi-cycle prompts longer than `2,048` tokens are never silently truncated before evaluation.
+
+### Generative prompts for Base and RLM
+
+[`scripts.chat_eval`](../../scripts/chat_eval.py) and [`scripts.rlm_chat_eval`](../../scripts/rlm_chat_eval.py) share the [ChatCORE instructions](../../tasks/chatcore.py).
+Each evaluator adds a blank line between the instruction and the original question when rendering the user message.
+
+**HumanEval** places this instruction before the original Python prompt.
+
+> Complete the following Python function according to its docstring. Return the complete function implementation, including its signature, in a single Python code block. Do not include explanations or usage examples.
+
+**GSM8K** places this instruction after the question.
+
+> Solve the problem step by step. Write your final numerical answer on a separate line in the format `#### <answer>`.
+
+Training examples and graders keep the original conversations.
+HumanEval reads imports from the beginning of the original prompt and runs the existing tests on the first extracted code block or the full completion if there is no block.
+GSM8K still grades the number after `#### ` and leaves calculator use optional.
+When comparing scores, record which prompts were used because earlier ChatCORE runs sent the original questions without these instructions.

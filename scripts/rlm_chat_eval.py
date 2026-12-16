@@ -117,6 +117,8 @@ def run_generative_eval(
     max_problems: int | None = None,
     step_hook=None,
 ) -> tuple[int, int]:
+    from tasks.chatcore import generative_eval_prompt
+
     num_problems = len(task_object) if max_problems is None else min(len(task_object), max_problems)
     num_passed = 0
     total = 0
@@ -125,7 +127,7 @@ def run_generative_eval(
         if step_hook is not None:
             step_hook(i + 1)
         conversation = task_object[i]
-        encoded_prompt = tokenizer.render_for_completion(conversation)
+        encoded_prompt = tokenizer.render_for_completion(generative_eval_prompt(task_object, conversation))
         results, _ = engine.generate_batch(
             encoded_prompt,
             num_samples=num_samples,

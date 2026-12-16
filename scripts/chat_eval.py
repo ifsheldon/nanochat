@@ -17,6 +17,7 @@ from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0
 from nanochat.checkpoint_manager import load_model
 from nanochat.engine import Engine
 
+from tasks.chatcore import generative_eval_prompt
 from tasks.humaneval import HumanEval
 from tasks.mmlu import MMLU
 from tasks.arc import ARC
@@ -65,7 +66,7 @@ def run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_
             conversation = task_object[i]
 
             # Tokenize the prompt
-            encoded_prompt = tokenizer.render_for_completion(conversation)
+            encoded_prompt = tokenizer.render_for_completion(generative_eval_prompt(task_object, conversation))
             # Get the completions
             results, _ = engine.generate_batch(
                 encoded_prompt,

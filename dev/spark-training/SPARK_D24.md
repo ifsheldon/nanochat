@@ -144,6 +144,7 @@ Its final scores and checkpoint paths are in `~/.cache/nanochat/spark-d24/report
 | ChatCORE (centered) | 0.2278 |
 
 The base and SFT validation BPB values measure different datasets.
+This run used the original GSM8K and HumanEval questions without the [explicit ChatCORE instructions](../RLM-training/EVALUATION_AND_GENERATION.md#generative-prompts-for-base-and-rlm).
 For a comparison with the recurrent model, see the [ARC-Easy and HumanEval answer analysis](../RLM-training/SFT/spark/ARC_EASY_HUMANEVAL_ANALYSIS.md).
 
 ## Local validation on September 5, 2026

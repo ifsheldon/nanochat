@@ -1,7 +1,9 @@
 # RLM SFT Experiments TODO
 
 Recorded on November 29, 2026; updated November 30, 2026 to reflect completed `global-token` / `plan_sft_epoch` (`#14`) / `--eval-every -1` (`#26`) / nullable cycle metrics (`#25`) code changes.
-On December 16, 2026, the [#41](https://github.com/ifsheldon/nanochat/issues/41) review identified 4G.1, 4H.1 and 4H.2 as the next three SFT runs.
+On December 16, 2026, the [#41](https://github.com/ifsheldon/nanochat/issues/41) review identified one fresh Base pretraining run (4G.0) and three SFT runs (4G.1, 4H.1 and 4H.2).
+The December 18 [evening update](../../meeting-notes/2026-12-18.md#evening-update) moved all three SFT runs to the same Plus release.
+For the H100 runs, start at [Plus data preflight](#plus-data-preflight) and use the commands immediately below it.
 The commands for retired experiments below document historical settings.
 Living experiment checklist accompanying [`SFT_AUDIT_AND_INSTABILITY_ANALYSIS.md`](SFT_AUDIT_AND_INSTABILITY_ANALYSIS.md) and [`LOSS_WEIGHTING.md`](LOSS_WEIGHTING.md).
 
@@ -31,12 +33,14 @@ All completed SFT baselines start from step `5574` pretraining checkpoints on th
 | **Exp 4D** | [Completed](https://github.com/ifsheldon/nanochat/issues/6#issuecomment-7771265143) | [Audit Section 4](SFT_AUDIT_AND_INSTABILITY_ANALYSIS.md#exact-empirical-signature-in-training_runnanochat-rlmpretrain-c511-m128sftupdatesjsonl) | Full epoch (`--num-iterations -1`) on `c511-m128` (`4x16:29,12x4:2,24x2:2`) with Stage-1 winner | Full mixed run with the 4F stabilizers | Does late warmdown drift (`u421 → u483`) disappear, and how far does `ChatCORE` recover above `0.0819`? |
 | **Exp 4E** | [Moved to 4H.1](https://github.com/ifsheldon/nanochat/issues/6#issuecomment-7771116386) | [Audit Section 4](SFT_AUDIT_AND_INSTABILITY_ANALYSIS.md#causal-chain) | Full epoch fixed-4c `c511-m128` baseline (`--episode-mix 4x16:32`, `global-token`, unscaled + `--warmup-ratio 0.05`, also tracked in [`#45`](https://github.com/ifsheldon/nanochat/issues/45)) | Run once under [#45](https://github.com/ifsheldon/nanochat/issues/45). | What is the healthy `511/128` `ChatCORE` ceiling without `4c -> 24c` mixed-episode unrolling? |
 | **Exp 4F** | [Completed](https://github.com/ifsheldon/nanochat/issues/6#issuecomment-7771265498) | [Audit Section 4](SFT_AUDIT_AND_INSTABILITY_ANALYSIS.md#causal-chain) & [Section 5](SFT_AUDIT_AND_INSTABILITY_ANALYSIS.md#5-safeguard-gaps-audited-on-nov-29--resolution-status) | `--load-optimizer 1 --max-grad-norm 1.0 --init-lr-frac 0.4 --shuffle-rows` | Implemented in `2f625df` ([#47](https://github.com/ifsheldon/nanochat/issues/47)) | Stabilized `1023/512` (`0.916`), `511/256` (`0.916`), and `511/128` (`0.946`) mixed SFT |
-| **4G · Base ~2K** | `[ ]` | [#44](https://github.com/ifsheldon/nanochat/issues/44) | Cropped Base SFT at `--init-lr-frac 0.4 --warmup-ratio 0.05` | Full `spark-d24` step 5568 on Spark | Establish the 2,048-token Base control for 4H. |
+| **4G · Base ~2K** | `[ ]` | [#44](https://github.com/ifsheldon/nanochat/issues/44) | Pretrain d24 from scratch, then run cropped Base SFT at `--init-lr-frac 0.4 --warmup-ratio 0.05` | Shared tokenizer and ClimbMix data | Establish the 2,048-token Base control for 4H. |
 | **4H · RLM ~2K** | `[ ]` | [#45](https://github.com/ifsheldon/nanochat/issues/45) | Fixed four-cycle `511/128` and `511/256` SFT with the 4G schedule, shuffled rows and clipping at 1.0 | Both pretrained in [#42](https://github.com/ifsheldon/nanochat/issues/42), use complete checkpoints with optimizer state | Compare memory widths at fixed length and each model against its mixed run. |
 
 ## Shared Measurement Protocol
 
-To keep comparisons controlled against Old `step 504`, New `step 498`, and New `step 483`, hold the pretraining checkpoint (`step 5574`), tokenizer, `seed=42`, `--total-batch-size`, `--num-iterations -1`, and `ChatCORE` settings fixed, and record four measurements for every run:
+For RLM comparisons against Old `step 504`, New `step 498`, and New `step 483`, hold the corresponding pretraining checkpoint (`step 5574`), tokenizer, `seed=42`, `--total-batch-size`, `--num-iterations -1` and `ChatCORE` settings fixed.
+Record the following four measurements for each RLM run.
+For Base, use the 4G.0 checkpoint and report the measurements specified in [#44](https://github.com/ifsheldon/nanochat/issues/44).
 
 1. **Training logs (`updates.jsonl`) & checkpoint weights**:
    - Early updates `1–10` per-group and per-cycle losses (note: cycles/groups with zero supervised targets now serialize `null` rather than `0.0`, alongside `cycle_supervised_targets`, `allocated_text_positions`, and `non_padding_text_positions`).
@@ -211,28 +215,106 @@ NANOCHAT_RUN_NAME=nanochat-rlm uv run --no-sync python -m scripts.rlm_sft \
 
 ## 4. ~2K Apples-to-Apples SFT Controls (`#44` & `#45`)
 
-Run **4G.1, 4H.1 and 4H.2** first, each with `--init-lr-frac 0.4 --warmup-ratio 0.05`, one epoch of the original mixture and the matching pretraining optimizer.
+Pretrain Base from scratch in **4G.0** before running **4G.1**.
+Both RLM pretraining checkpoints are available, so **4H.1 and 4H.2** can proceed independently.
+All three SFT runs use `--init-lr-frac 0.4 --warmup-ratio 0.05`, one epoch of the same Plus mixture and the matching pretraining optimizer.
 Use the same evaluator revision and prompts across the three models.
+The historical Base and mixed RLM runs used different training data and benchmarks.
+Comparisons to those runs also change the data, so they cannot isolate the effect of cropping, episode length or memory.
 Keep the additional [format diagnostics](https://github.com/ifsheldon/nanochat/issues/43#issuecomment-7768310405) separate from the primary comparison.
 The zero-warmup controls are optional and change only `--warmup-ratio` to `0.0` and the output suffix to `-w0`.
 
-### TODO 4G · Clean cropped Base SFT ([#44](https://github.com/ifsheldon/nanochat/issues/44))
+### Plus data preflight
 
-- `[ ]` **4G.1** Train `base-cropped-w005` from the full `spark-d24-bf16` checkpoint at step 5,568. Record revision, hardware, update count, validation BPB, final parameter norms and checkpoint.
-- `[ ]` **4G.2** Evaluate all five ChatCORE tasks with the same settings as 4H.3.
-- `[ ]` **4G.3** Compare against both fixed four-cycle models and report results in #44, #1 and #41. Historical Base step 574 also differs in packing, Muon weight decay handling and learning rate schedule.
-- `[ ]` **4G.4** Run `base-cropped-w0` only if testing warmup sensitivity, then repeat the measurements.
+Use one Git commit for 4G.1, 4H.1, 4H.2 and their evaluations.
+Record `git rev-parse HEAD` before starting.
+Run each command as one process on a single H100, selecting the GPU with `CUDA_VISIBLE_DEVICES` if needed.
+Start in a shell without an exported `NANOCHAT_BASE_DIR` because that variable overrides the RLM run name.
+Run the following from the repository root on the H100 host with network access, then keep the same `NANOCHAT_DATASETS_DIR` for training and evaluation.
+The default cache is `datasets/task_data/hub/`.
+The [shared loader](../../../tasks/sft.py) reads the [pinned revisions](../../../tasks/releases.py) directly from Hugging Face.
 
-Use a separate `NANOCHAT_BASE_DIR` per run with the matching `base_checkpoints/spark-d24-bf16/` and `tokenizer/`.
-The complete source checkpoint is under `~/.cache/nanochat/spark-d24` on Spark.
-The H100 seed contains only the input embedding weights.
-The Base trainer supports cropping and the shared schedule. Gradient clipping and packed-row shuffling are RLM options.
+| Source | Revision | Use |
+| --- | --- | --- |
+| [SmolTalk Small Plus](https://huggingface.co/datasets/mapleL/SmolTalkSmallPlus/tree/9ba3e4a1f9960d7f50c27d10258f98a398824873) | `9ba3e4a1` | 460,341 conversations once, including the reviewed math rows |
+| [MMLU](https://huggingface.co/datasets/cais/mmlu/tree/c30699e8356da336a370243923dbaf21066bb9fe) | `c30699e8` | 99,842 auxiliary training questions three times |
+| [GSM8K++ v1.1.0](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/tree/87f1d5415c28fe907aad9738d60cdb4c581b386a) | `87f1d541` | 7,473 questions with [A, B, C and D](../../SFT_DATA_PLAN.md#frozen-instructions) once each |
+| [HumanEval++](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/f2d29596b0a8b543ba5b85f89bd191be179b8dfa) | `f2d29596` | 164 test problems, zero training examples |
 
 ```bash
-NANOCHAT_BASE_DIR=training_run/spark-d24-sft-cropped-w005 \
+uv sync --locked --extra gpu
+uv run --no-sync python - <<'PY'
+from collections import Counter
+from tasks.chatcore import build_task
+from tasks.sft import build_sft_datasets, training_revisions
+
+train, val = build_sft_datasets(3, 4, validate=True)
+assert train.lengths == [460341, 99842, 99842, 99842, 29892]
+assert val.lengths == [24229, 5200, 420]
+variants = Counter(train.tasks[-1].ds.table["version"].to_pylist())
+assert variants == {v: 7473 for v in "ABCD"}
+assert len(build_task("GSM8K++")) == 1319
+assert len(build_task("HumanEval++")) == 164
+print(training_revisions(3, 4))
+print(len(train), len(val), variants)
+PY
+```
+
+Expect 789,759 training and 29,849 validation conversations.
+The original recipe also had 789,759 training conversations, so check the variant counts and the three training revisions in the launch log.
+Base saves `user_config.training_revisions` in its SFT checkpoint metadata and RLM saves `sft_config.training_revisions` in `run.json`.
+Keep the separate Python completion draft out of all three runs, even if a newer release appears between runs.
+Only a future experiment will add the verified HumanEval++ training split.
+
+### TODO 4G · Fresh Base pretraining and cropped SFT ([#44](https://github.com/ifsheldon/nanochat/issues/44))
+
+- `[ ]` **4G.0** Pretrain d24 Base from random weights for 5,568 updates. Save the model, optimizer, metadata, validation BPB and training log.
+- `[ ]` **4G.1** Train `base-cropped-w005` from the new 4G.0 checkpoint and optimizer. Record revision, hardware, update count, validation BPB, final parameter norms and checkpoint.
+- `[ ]` **4G.2** Evaluate all five ChatCORE tasks with the same settings as 4H.3.
+- `[ ]` **4G.3** Compare against both fixed four-cycle models and report results in #44, #1 and #41. Historical Base step 574 also differs in packing, Muon weight decay handling and learning rate schedule.
+- `[ ]` **4G.4** Run `base-cropped-w0` from the same 4G.0 checkpoint and optimizer in a separate run directory only if testing warmup sensitivity, then repeat the measurements.
+
+#### 4G.0 · Base pretraining
+
+The old Spark weights reflect the [packing bug](https://github.com/ifsheldon/nanochat/issues/2) during pretraining as well as SFT, as documented in [#1](https://github.com/ifsheldon/nanochat/issues/1).
+Start with an empty `training_run/base-d24-4g/` on the H100.
+Copy only `tokenizer.pkl` and `token_bytes.pt` from the shared RLM tokenizer into `training_run/base-d24-4g/tokenizer/`.
+Their hashes should match the [seed manifest](../../../assets/h100-seed/manifest.json).
+Use the first 170 ClimbMix training shards and validation shard 06542.
+If needed, fetch them with `uv run --no-sync python -m nanochat.dataset -n 170`.
+
+The [pretraining loader](../../../nanochat/dataloader.py) crops long documents by default.
+Train from step 0 with random weights and a fresh optimizer.
+The **5,568** updates preserve the historical d24 budget of 5,838,471,168 text positions, about 0.09% above the 5,833,347,072 positions per RLM run in #45.
+
+```bash
+NANOCHAT_BASE_DIR=training_run/base-d24-4g NANOCHAT_TRAIN_SHARDS=170 \
+NANOCHAT_DTYPE=bfloat16 NANOCHAT_ATTENTION_IMPL=sdpa \
+uv run --no-sync python -m scripts.base_train \
+    --device-type cuda --model-tag base-d24-4g \
+    --depth 24 --aspect-ratio 64 --head-dim 128 --window-pattern L \
+    --max-seq-len 2048 --device-batch-size 16 --total-batch-size 1048576 \
+    --num-iterations 5568 --target-param-data-ratio 8 \
+    --warmup-steps 40 --warmdown-ratio 0.65 --final-lr-frac 0.05 \
+    --eval-every 100 --eval-tokens 1048576 \
+    --core-metric-every -1 --sample-every -1 \
+    --save-every 100 --keep-checkpoints 2
+```
+
+#### 4G.1 · Cropped Base SFT
+
+Use the newly saved step 5,568 weights and optimizer under `base_checkpoints/base-d24-4g/` in the same run directory.
+The SFT trainer writes to `chatsft_checkpoints/base-d24-4g/`.
+Gradient clipping and packed-row shuffling are RLM options.
+Both 511 RLM runs used pretrained Spark input embeddings and froze them for part of pretraining, whereas Base starts with random embeddings.
+The comparison measures the full training recipes and cannot isolate the effect of recurrence.
+
+```bash
+NANOCHAT_BASE_DIR=training_run/base-d24-4g \
 NANOCHAT_DTYPE=bfloat16 NANOCHAT_ATTENTION_IMPL=sdpa \
 uv run --no-sync python -m scripts.chat_sft \
-    --model-tag spark-d24-bf16 --model-step 5568 --load-optimizer 1 \
+    --model-tag base-d24-4g --model-step 5568 --load-optimizer 1 \
+    --mmlu-epochs 3 --gsm8k-epochs 4 \
     --crop-long-conversations --max-seq-len 2048 \
     --device-batch-size 16 --total-batch-size 1048576 \
     --num-iterations -1 --init-lr-frac 0.4 --warmup-ratio 0.05 \
@@ -263,12 +345,36 @@ uv run --no-sync python -m scripts.rlm_sft \
     --checkpoint-dir "training_run/nanochat-rlm/pretrain-c511-m${memory}/train/checkpoints" \
     --step 5574 --load-optimizer 1 \
     --output-dir "training_run/nanochat-rlm/pretrain-c511-m${memory}/sft-4c-w005" \
+    --mmlu-epochs 3 --gsm8k-epochs 4 \
     --episode-mix 4x16:32 --total-batch-size 1046528 \
     --loss-weighting global-token --shuffle-rows --seed 42 \
     --max-grad-norm 1.0 --init-lr-frac 0.4 --warmup-ratio 0.05 \
     --warmdown-ratio 0.5 --final-lr-frac 0.0 \
     --num-iterations -1 --eval-every 50 --save-every 200
 ```
+
+### 4G.2 and 4H.3 · Evaluate the final checkpoints
+
+Use the final checkpoint from each completed run and save each command's log.
+The defaults select ARC-Easy, ARC-Challenge, MMLU, GSM8K++ with instruction B and HumanEval++ with the #43 completion instruction.
+Run the RLM command once for each memory size.
+
+```bash
+NANOCHAT_BASE_DIR=training_run/base-d24-4g \
+NANOCHAT_DTYPE=bfloat16 NANOCHAT_ATTENTION_IMPL=sdpa \
+uv run --no-sync python -m scripts.chat_eval -i sft --model-tag base-d24-4g \
+    -b 32 -t 0 -n 1 -m 512
+
+memory=128
+run="training_run/nanochat-rlm/pretrain-c511-m${memory}/sft-4c-w005"
+NANOCHAT_RUN_NAME=nanochat-rlm \
+NANOCHAT_DTYPE=bfloat16 NANOCHAT_ATTENTION_IMPL=sdpa \
+uv run --no-sync python -m scripts.rlm_chat_eval --checkpoint-dir "$run/checkpoints" \
+    -b 32 -t 0 -n 1 -m 512 --seed 42 --output "$run/chatcore-plus.json"
+```
+
+Report the five task scores and the Plus aggregate together with the checkpoint step, Git revision and training revisions.
+Use [separate runs for the original benchmarks](../EVALUATION_AND_GENERATION.md#generative-prompts-for-base-and-rlm) and label the prompt version.
 
 ---
 

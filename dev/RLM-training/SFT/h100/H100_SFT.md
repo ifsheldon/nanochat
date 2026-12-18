@@ -2,6 +2,8 @@
 
 Unlike distributed multi-GPU pretraining ([H100 pretraining](../../pretrain/h100/H100_RLM.md)), [`scripts/rlm_sft.py`](../../../../scripts/rlm_sft.py) executes in a **single process** (`WORLD_SIZE=1`).
 Select one physical H100 GPU with `CUDA_VISIBLE_DEVICES`, point `--checkpoint-dir` to `<run>/train/checkpoints`, and configure `--episode-mix` and `--loss-weighting` per [SFT settings](../SFT_SETTINGS.md).
+For #44 and #45, use the [Plus data check and fixed four-cycle commands](../EXPERIMENTS_TODO.md#plus-data-preflight).
+The mixed example below uses the current Plus loader, while the completed baselines used the original datasets.
 
 ## Running H100 SFT
 

@@ -137,6 +137,10 @@ See the [RLM design](dev/RLM-architecture/RLM_DESIGN.md), the [local proposal re
 For pretraining on 1, 2, or 4 H100 80 GB or H100 NVL 94 GB GPUs on one host, with a compact embedding checkpoint, ordered capacity probes, automatic attention benchmarking, and resume across GPU counts, see the [H100 RLM guide](dev/RLM-training/pretrain/h100/H100_RLM.md).
 The launcher requires `--num-gpus {1,2,4}` for fresh runs and resume.
 
+Base and RLM SFT share a [fixed recipe](dev/RLM-training/SFT/SFT_SETTINGS.md#training-and-validation-data) with SmolTalk Small Plus, MMLU and four instructed GSM8K++ variants per question.
+The current HumanEval++ release is reserved for evaluation.
+For the three H100 comparisons, use the [data check and launch commands](dev/RLM-training/SFT/EXPERIMENTS_TODO.md#plus-data-preflight).
+
 SFT packs complete conversations when possible and truncates the shortest oversized conversation only when none fits an empty row.
 Examples without assistant targets inside the context window are excluded and counted toward dataset progress; a dataset cycle with no usable targets on a rank raises an error.
 SFT iteration limits count optimizer updates, including when gradient accumulation is enabled; default epoch-based training finishes the update that crosses the dataset-consumption boundary.

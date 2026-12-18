@@ -38,6 +38,11 @@ Run commands from the repository root unless a guide says otherwise.
 - [D24 training and final evaluation results](spark-training/SPARK_D24.md)
 - [D24 loop retrofit experiments on SFT step 574](spark-training/LOOP_RETROFIT.md)
 
+## Meeting notes
+
+- [December 18, 2026 · SFT data and evaluation](meeting-notes/2026-12-18.md)
+- [November 17, 2026 · Baselines, context length and training plans](meeting-notes/2026-11-17.md)
+
 ## Shared references
 
 - [RLM model profiles: bundled profiles, seven-field spec, and validation](../model_profiles/README.md)

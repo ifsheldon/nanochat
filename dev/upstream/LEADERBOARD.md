@@ -6,7 +6,7 @@ The primary metric we care about is "time to GPT-2" - the wall clock time needed
 
 ## How to
 
-The script [runs/speedrun.sh](../runs/speedrun.sh) always implements the current state of the art on the leaderboard.
+The script [runs/speedrun.sh](../../runs/speedrun.sh) always implements the current state of the art on the leaderboard.
 
 In practice, I tune the base_train command a little bit. For example, once all the setup is configured and a tokenizer is trained, I like to do something like:
 
@@ -146,7 +146,7 @@ total_training_time 9922
 Minimum validation bpb: 0.74645
 ```
 
-The big change here is that the batch size was doubled from 0.5M to 1M, which works better for a d26 model and allowed me to decrease the number of optimization steps a bit via `--target-param-data-ratio` from 8.5 to 8.25. The TLDR is that the original batch size of 0.5M was tuned for d12, but bigger models (e.g. d26) prefer larger total batch size. I determined in experiments that d26 prefers 1M. Then I implemented and merged a principled way to calculate the optimal batch size given depth so that all nanochat models of all depths benefit. See [dev/LOG.md](dev/LOG.md) entry "2026-02-05: Auto Batch Size Scaling" for more detail.
+The big change here is that the batch size was doubled from 0.5M to 1M, which works better for a d26 model and allowed me to decrease the number of optimization steps a bit via `--target-param-data-ratio` from 8.5 to 8.25. The TLDR is that the original batch size of 0.5M was tuned for d12, but bigger models (e.g. d26) prefer larger total batch size. I determined in experiments that d26 prefers 1M. Then I implemented and merged a principled way to calculate the optimal batch size given depth so that all nanochat models of all depths benefit. See the [February 5 development log entry on automatic batch size scaling](LOG.md#2026-02-05-auto-batch-size-scaling) for more detail.
 
 ## Run 4
 

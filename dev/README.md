@@ -52,5 +52,10 @@ Run commands from the repository root unless a guide says otherwise.
 - [GSM8K++ on Hugging Face](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus) and [eight recurring issues with worked examples](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/blob/main/ISSUE_TYPES.md)
 - [GSM8K++ revision principles](GSM8K_PLUS_PLUS_PRINCIPLES.md) and [English translation](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/blob/main/REVISION_PRINCIPLES.md)
 - [GSM8K++ release, examples, and per-question changes](GSM8K_PLUS_PLUS.md)
-- [Development log](LOG.md)
-- [Leaderboard](LEADERBOARD.md)
+
+## Upstream nanochat
+
+- [Development log](upstream/LOG.md) and [GPT-2 speedrun leaderboard](upstream/LEADERBOARD.md)
+- [GPT-3 CORE score estimates](upstream/estimate_gpt3_core.ipynb) and [scaling analysis](upstream/scaling_analysis.ipynb)
+- [Pretraining data preparation script](upstream/repackage_data_reference.py)
+- [Nanochat logo](upstream/nanochat.png) and [January 2026 scaling laws plot](upstream/scaling_laws_jan26.png)

@@ -1,6 +1,6 @@
 # HumanEval++ 逐题复核
 
-本表记录独立建议，尚未改写题库。[审查原则、来源和实验口径](HUMANEVAL_PLUS_PLUS.md)解释每个版本的用途。
+本表保留首轮判断与实测值。**最新建议见[第二轮逐题复核](HUMANEVAL_PLUS_PLUS_OVERREVISION.md)。** [审查原则、来源和实验口径](HUMANEVAL_PLUS_PLUS.md)解释每个版本的用途。
 
 按原始 `task_id` 排序，页内搜索 `HumanEval/编号` 或函数名即可定位。每题可以有多个修改点，索引只按首要行动分组。
 

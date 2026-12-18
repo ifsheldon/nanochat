@@ -49,7 +49,7 @@ Run commands from the repository root unless a guide says otherwise.
 - [RLM model profiles: bundled profiles, seven-field spec, and validation](../model_profiles/README.md)
 - [Plot NanoChat and RLM training curves](../.agents/skills/plot-nanochat-training/SKILL.md), a project-local skill with optional original NanoChat comparisons.
 - [Project storage](PROJECT_STORAGE.md)
-- [HumanEval++ review principles, source comparisons, and findings](HUMANEVAL_PLUS_PLUS.md) and [individual judgments for all 164 tasks](HUMANEVAL_PLUS_PLUS_REVIEW.md)
+- [HumanEval++ on Hugging Face](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus), [revision principles and validation](HUMANEVAL_PLUS_PLUS.md), [decisions for all 164 tasks](HUMANEVAL_PLUS_PLUS_OVERREVISION.md), and [first-pass findings and version comparisons](HUMANEVAL_PLUS_PLUS_REVIEW.md)
 - [GSM8K++ on Hugging Face](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus) and [eight recurring issues with worked examples](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/blob/main/ISSUE_TYPES.md)
 - [GSM8K++ revision principles](GSM8K_PLUS_PLUS_PRINCIPLES.md) and [English translation](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/blob/main/REVISION_PRINCIPLES.md)
 - [GSM8K++ release, examples, and per-question changes](GSM8K_PLUS_PLUS.md)

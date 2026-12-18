@@ -15,7 +15,48 @@ Notice that GSM8K uses tool calls inside << >> tags.
 """
 
 import re
-from tasks.common import Task, load_hub_dataset
+
+import pyarrow as pa
+
+from tasks.common import HubDataset, Task, load_hub_dataset
+from tasks.releases import GSM8K_PLUS
+
+
+VARIANTS = ("A", "B", "C", "D")
+STANDARD_INSTRUCTION = (
+    "Use the calculator when needed. Write the final numerical answer on a separate line as #### <answer>."
+)
+
+
+def _instructed_train(source: HubDataset, epochs: int) -> HubDataset:
+    """Join the published instructions by *physical* source row, before either shuffle."""
+    instructions = GSM8K_PLUS.load("instructions/train.parquet")
+    prompts = {}
+    for item in instructions.table.to_pylist():
+        row, version = item["row"], item["version"]
+        key = (row, version)
+        if (item["split"] != "train" or not 0 <= row < len(source)
+                or version not in VARIANTS or key in prompts):
+            raise ValueError(f"Invalid or duplicate GSM8K++ training instruction {key}")
+        instruction = item["instruction"]
+        if item["placement"] not in ("before", "after") or "####" not in instruction:
+            raise ValueError(f"Invalid GSM8K++ placement or missing answer format for {key}")
+        prompts[key] = item
+    if len(prompts) != len(source) * len(VARIANTS):
+        raise ValueError("Each GSM8K++ training row needs exactly one A, B, C and D instruction")
+
+    examples = []
+    for row, problem in enumerate(source.table.to_pylist()):
+        for epoch in range(epochs):
+            version = VARIANTS[epoch % len(VARIANTS)]
+            item = prompts[row, version]
+            question, instruction = problem["question"], item["instruction"]
+            parts = (instruction, question) if item["placement"] == "before" else (question, instruction)
+            examples.append({
+                "row": row, "version": version, "intent": item["intent"],
+                "question": "\n\n".join(parts), "answer": problem["answer"],
+            })
+    return HubDataset(pa.Table.from_pylist(examples))
 
 
 GSM_RE = re.compile(r"#### (\-?[0-9\.\,]+)")
@@ -35,11 +76,21 @@ def extract_answer(completion):
 
 class GSM8K(Task):
 
-    def __init__(self, subset, split, **kwargs):
+    def __init__(self, subset, split, *, plus=False, epochs=4, **kwargs):
         super().__init__(**kwargs)
         assert subset in ["main", "socratic"], "GSM8K subset must be main|socratic"
         assert split in ["train", "test"], "GSM8K split must be train|test"
-        self.ds = load_hub_dataset("openai/gsm8k", subset, split=split).shuffle(seed=42)
+        self.plus = plus
+        self.split = split
+        if plus:
+            if subset != "main":
+                raise ValueError("GSM8K++ uses the main subset")
+            data = GSM8K_PLUS.load(f"main/{split}/00000.parquet")
+            if split == "train":
+                data = _instructed_train(data, epochs)
+        else:
+            data = load_hub_dataset("openai/gsm8k", subset, split=split)
+        self.ds = data.shuffle(seed=42)
 
     @property
     def eval_type(self):
@@ -52,6 +103,9 @@ class GSM8K(Task):
         """ Get a single problem from the dataset. """
         row = self.ds[index]
         question = row['question'] # string of the question prompt
+        if self.plus and self.split == "test":
+            # There is no instructions/test. Validation and ChatCORE both use B.
+            question = f"{question}\n\n{STANDARD_INSTRUCTION}"
         answer = row['answer'] # string of the full solution and the answer after #### marker
         # Create and return the Conversation object
         # This is tricky because GSM8K uses tool calls, which we need to parse here.

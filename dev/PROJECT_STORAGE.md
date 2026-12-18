@@ -21,12 +21,15 @@ datasets/
   .gitkeep
   base_data_climbmix/
   task_data/
+    hub/
   eval_bundle/
 ```
 
 The exact checkpoint and log subdirectories depend on the training workflow.
 Tokenizers, model and optimizer checkpoints, measurements, reports, and library caches belong to the selected run.
 ClimbMix pretraining shards, downloaded task datasets, and the CORE evaluation bundle belong to the shared datasets directory.
+The [Plus SFT recipe](../tasks/sft.py) caches the [pinned Hub files](../tasks/releases.py) in `task_data/hub/` under that directory.
+Use the same `NANOCHAT_DATASETS_DIR` for data preparation, training and evaluation.
 Additional shared data does not need to be copied into each run.
 Concurrent runs serialize shared downloads, and an interrupted CORE extraction can retry from its cached archive.
 Git tracks the two `.gitkeep` placeholders and ignores other contents beneath these storage roots.

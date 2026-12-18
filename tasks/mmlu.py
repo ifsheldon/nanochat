@@ -4,19 +4,24 @@ https://huggingface.co/datasets/cais/mmlu
 """
 
 from tasks.common import Task, load_hub_dataset, render_mc
+from tasks.releases import MMLU_RELEASE
 
 class MMLU(Task):
 
     letters = ('A', 'B', 'C', 'D')
     groups = ('abstract_algebra', 'anatomy', 'astronomy', 'business_ethics', 'clinical_knowledge', 'college_biology', 'college_chemistry', 'college_computer_science', 'college_mathematics', 'college_medicine', 'college_physics', 'computer_security', 'conceptual_physics', 'econometrics', 'electrical_engineering', 'elementary_mathematics', 'formal_logic', 'global_facts', 'high_school_biology', 'high_school_chemistry', 'high_school_computer_science', 'high_school_european_history', 'high_school_geography', 'high_school_government_and_politics', 'high_school_macroeconomics', 'high_school_mathematics', 'high_school_microeconomics', 'high_school_physics', 'high_school_psychology', 'high_school_statistics', 'high_school_us_history', 'high_school_world_history', 'human_aging', 'human_sexuality', 'international_law', 'jurisprudence', 'logical_fallacies', 'machine_learning', 'management', 'marketing', 'medical_genetics', 'miscellaneous', 'moral_disputes', 'moral_scenarios', 'nutrition', 'philosophy', 'prehistory', 'professional_accounting', 'professional_law', 'professional_medicine', 'professional_psychology', 'public_relations', 'security_studies', 'sociology', 'us_foreign_policy', 'virology', 'world_religions')
 
-    def __init__(self, subset, split, **kwargs):
+    def __init__(self, subset, split, *, pinned=False, **kwargs):
         super().__init__(**kwargs)
         assert subset in ["all"], f"subset {subset} must be all"
         assert split in ["auxiliary_train", "validation", "dev", "test"], f"split {split} must be auxiliary_train|validation|dev|test"
         self.subset = subset
         self.split = split
-        self.ds = load_hub_dataset("cais/mmlu", subset, split=split).shuffle(seed=42)
+        if pinned:
+            data = MMLU_RELEASE.load(f"all/{split}-00000-of-00001.parquet")
+        else:
+            data = load_hub_dataset("cais/mmlu", subset, split=split)
+        self.ds = data.shuffle(seed=42)
 
     @property
     def eval_type(self):

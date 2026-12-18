@@ -5,14 +5,20 @@ We use the "smol" version, which is more appropriate for smaller models.
 """
 
 from tasks.common import Task, load_hub_dataset
+from tasks.releases import SMOLTALK_PLUS
 
 class SmolTalk(Task):
     """ smol-smoltalk dataset. train is 460K rows, test is 24K rows. """
 
-    def __init__(self, split, **kwargs):
+    def __init__(self, split, *, plus=False, **kwargs):
         super().__init__(**kwargs)
         assert split in ["train", "test"], "SmolTalk split must be train|test"
-        self.ds = load_hub_dataset("HuggingFaceTB/smol-smoltalk", split=split).shuffle(seed=42)
+        if plus:
+            shards = 4 if split == "train" else 1
+            data = SMOLTALK_PLUS.load(*(f"default/{split}/{i:05d}.parquet" for i in range(shards)))
+        else:
+            data = load_hub_dataset("HuggingFaceTB/smol-smoltalk", split=split)
+        self.ds = data.shuffle(seed=42)
         self.length = len(self.ds)
 
     def num_examples(self):

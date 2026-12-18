@@ -1,0 +1,11 @@
+{
+  "name": "nanochat data inspection",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
+  "remoteUser": "dev",
+  "mounts": [
+    "type=volume,source=nanochat-dev-home,target=/home/dev"
+  ]
+}

@@ -45,6 +45,7 @@ Run commands from the repository root unless a guide says otherwise.
 
 ## Shared references
 
+- [Fedora Dev Container for inspecting training data](../.devcontainer/README.md)
 - [RLM model profiles: bundled profiles, seven-field spec, and validation](../model_profiles/README.md)
 - [Plot NanoChat and RLM training curves](../.agents/skills/plot-nanochat-training/SKILL.md), a project-local skill with optional original NanoChat comparisons.
 - [Project storage](PROJECT_STORAGE.md)

@@ -27,6 +27,8 @@ See the [leaderboard guide](dev/upstream/LEADERBOARD.md) for how to interpret th
 
 ## Getting started
 
+For inspecting datasets without installing the training stack, open the [Fedora data inspection container](.devcontainer/README.md).
+
 ### Setup
 
 nanochat uses [uv](https://docs.astral.sh/uv/) for dependency management.

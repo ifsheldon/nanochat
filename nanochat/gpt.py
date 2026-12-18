@@ -314,6 +314,11 @@ class GPT(nn.Module):
         window_sizes[-1] = (long_window, 0)
         return window_sizes
 
+    @property
+    def cache_layers(self) -> int:
+        """Number of attention applications that need distinct KV cache slots."""
+        return self.config.n_layer
+
     def get_device(self):
         return self.transformer.wte.weight.device
 
@@ -376,7 +381,7 @@ class GPT(nn.Module):
         """Bytes to *store* one token of KV cache during inference, per row (all layers)."""
         head_dim = self.config.n_embd // self.config.n_head
         kv_dtype_bytes = COMPUTE_DTYPE.itemsize # the KV cache is kept in the compute dtype
-        return self.config.n_layer * 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes
+        return self.cache_layers * 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes
 
     def kv_read_bytes(self, context_len):
         """Bytes of KV cache *read* by one decode step at a given context length, per row.
@@ -509,12 +514,9 @@ class GPT(nn.Module):
             x = self._apply_smear(x, x_pre_smear)
             kv_cache.prev_embedding = next_prev_embedding
 
-        # Forward the trunk of the Transformer
         x0 = x  # save initial normalized embedding for x0 residual
-        n_layer = self.config.n_layer
-        backout_layer = n_layer // 2  # cache at halfway point
-        x_backout = None
-        for i, block in enumerate(self.transformer.h):
+
+        def apply_block(i, block, x):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
             if ve is not None and (prefix_tokens or suffix_tokens):
@@ -522,15 +524,24 @@ class GPT(nn.Module):
             if activation_checkpointing and self.training and torch.is_grad_enabled():
                 if kv_cache is not None:
                     raise ValueError("Activation checkpointing cannot mutate a KV cache")
-                x = checkpoint(block, x, ve, cos_sin, self.window_sizes[i], None, use_reentrant=False)
-            else:
-                x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
-            if i == backout_layer:
-                x_backout = x
+                return checkpoint(block, x, ve, cos_sin, self.window_sizes[i], None, use_reentrant=False)
+            return block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
+
+        x, x_backout = self._forward_blocks(x, apply_block)
         # Subtract mid-layer residual to remove low-level features before logit projection
         if x_backout is not None:
             x = x - self.backout_lambda.to(x.dtype) * x_backout
         return norm(x)
+
+    def _forward_blocks(self, x, apply_block):
+        """Run the physical layers in order and retain the midpoint for backout."""
+        backout_layer = self.config.n_layer // 2
+        x_backout = None
+        for i, block in enumerate(self.transformer.h):
+            x = apply_block(i, block, x)
+            if i == backout_layer:
+                x_backout = x
+        return x, x_backout
 
     def _compute_logits(self, x):
         """Project selected hidden states to the original, soft-capped vocabulary."""
@@ -541,8 +552,9 @@ class GPT(nn.Module):
         logits = softcap * torch.tanh(logits / softcap) # squash the logits
         return logits
 
-    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
-        B, T = idx.size()
+    def _forward_hidden(self, idx, kv_cache=None):
+        """Compute normalized states before selecting positions for the vocabulary projection."""
+        _, T = idx.size()
 
         # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
         T0 = 0 if kv_cache is None else kv_cache.get_pos()
@@ -555,8 +567,10 @@ class GPT(nn.Module):
         cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T]
 
         x = self.transformer.wte(idx).to(COMPUTE_DTYPE)
-        x = self._forward_embeddings(x, idx, cos_sin, kv_cache, T0=T0)
-        logits = self._compute_logits(x)
+        return self._forward_embeddings(x, idx, cos_sin, kv_cache, T0=T0)
+
+    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
+        logits = self._compute_logits(self._forward_hidden(idx, kv_cache))
 
         if targets is not None:
             # training: given the targets, compute and return the loss

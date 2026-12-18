@@ -36,6 +36,7 @@ class MockModel:
     def __init__(self, vocab_size=262):  # 256 bytes + 6 special tokens
         self.vocab_size = vocab_size
         self.config = MockConfig()
+        self.cache_layers = self.config.n_layer
         self._device = torch.device("cpu")
 
     def get_device(self):
@@ -388,6 +389,7 @@ def test_engine_calculator_tool_valid_and_rejected_expressions():
     class ScriptedModel:
         def __init__(self):
             self.config = MockConfig()
+            self.cache_layers = self.config.n_layer
             self._device = torch.device("cpu")
             self.cursor = 0
 
@@ -664,6 +666,7 @@ def test_engine_finished_lane_emits_masked_placeholder_and_skips_tools(monkeypat
     class TwoLaneModel:
         def __init__(self):
             self.config = MockConfig()
+            self.cache_layers = self.config.n_layer
             self._device = torch.device("cpu")
             self.forward_calls = 0
             self.step = 0

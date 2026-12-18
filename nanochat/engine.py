@@ -285,6 +285,44 @@ class RowState:
         self.python_expr_tokens = [] # Tokens of the current python expression
         self.completed = False # Whether this row has completed generation
 
+
+class TokenProcessor:
+    """Apply the same row-local stop and calculator rules to each generated token."""
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.python_start = tokenizer.encode_special("<|python_start|>")
+        self.python_end = tokenizer.encode_special("<|python_end|>")
+        self.output_start = tokenizer.encode_special("<|output_start|>")
+        self.output_end = tokenizer.encode_special("<|output_end|>")
+        self.assistant_end = tokenizer.encode_special("<|assistant_end|>")
+        self.bos = tokenizer.get_bos_token_id()
+
+    def step(self, state: RowState, sampled: int) -> tuple[int, int]:
+        """Return the token to feed back and its training mask (0 for forced tokens)."""
+        if state.completed:
+            return self.bos, 0
+        forced = bool(state.forced_tokens)
+        token = state.forced_tokens.popleft() if forced else sampled
+        if token == self.assistant_end or token == self.bos:
+            state.completed = True
+        elif token == self.python_start:
+            state.in_python_block = True
+            state.python_expr_tokens = []
+        elif token == self.python_end and state.in_python_block:
+            state.in_python_block = False
+            if state.python_expr_tokens:
+                result = use_calculator(self.tokenizer.decode(state.python_expr_tokens))
+                if isinstance(result, str):
+                    state.forced_tokens.append(self.output_start)
+                    state.forced_tokens.extend(self.tokenizer.encode(result))
+                    state.forced_tokens.append(self.output_end)
+            state.python_expr_tokens = []
+        elif state.in_python_block:
+            state.python_expr_tokens.append(token)
+        return token, int(not forced)
+
+
 class Engine:
 
     def __init__(self, model, tokenizer):
@@ -318,18 +356,11 @@ class Engine:
         rng = torch.Generator(device=device)
         rng.manual_seed(seed)
 
-        # Get the special tokens we need to coordinate the tool use state machine
-        get_special = lambda s: self.tokenizer.encode_special(s)
-        python_start = get_special("<|python_start|>")
-        python_end = get_special("<|python_end|>")
-        output_start = get_special("<|output_start|>")
-        output_end = get_special("<|output_end|>")
-        assistant_end = get_special("<|assistant_end|>") # if sampled, ends row
-        bos = self.tokenizer.get_bos_token_id() # if sampled, ends row
+        processor = TokenProcessor(self.tokenizer)
 
         # 1) Run a batch 1 prefill of the prompt tokens
         m = self.model.config
-        kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": m.n_embd // m.n_head, "num_layers": m.n_layer}
+        kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": m.n_embd // m.n_head, "num_layers": self.model.cache_layers}
         kv_cache_prefill = KVCache(
             batch_size=1,
             seq_len=prompt_len,
@@ -378,37 +409,10 @@ class Engine:
             # Process each row: choose the next token, update state, optional tool use
             token_column = [] # contains the next token id along each row
             token_masks = [] # contains the mask (was it sampled (1) or forced (0)?) along each row
-            for i, state in enumerate(row_states):
-                if state.completed:
-                    token_masks.append(0)
-                    token_column.append(bos)
-                    continue
-                # Select the next token in this row
-                is_forced = len(state.forced_tokens) > 0 # are there tokens waiting to be forced in deque?
-                token_masks.append(0 if is_forced else 1) # mask is 0 if forced, 1 if sampled
-                next_token = state.forced_tokens.popleft() if is_forced else sampled_tokens[i]
-                token_column.append(next_token)
-                # On <|assistant_end|> or <|bos|>, mark the row as completed
-                if next_token == assistant_end or next_token == bos:
-                    state.completed = True
-                    continue
-                # Handle tool logic
-                if next_token == python_start:
-                    state.in_python_block = True
-                    state.python_expr_tokens = []
-                elif next_token == python_end and state.in_python_block:
-                    state.in_python_block = False
-                    if state.python_expr_tokens:
-                        expr = self.tokenizer.decode(state.python_expr_tokens)
-                        result = use_calculator(expr)
-                        if isinstance(result, str):
-                            result_tokens = self.tokenizer.encode(result)
-                            state.forced_tokens.append(output_start)
-                            state.forced_tokens.extend(result_tokens)
-                            state.forced_tokens.append(output_end)
-                    state.python_expr_tokens = []
-                elif state.in_python_block:
-                    state.python_expr_tokens.append(next_token)
+            for state, sampled in zip(row_states, sampled_tokens, strict=True):
+                token, mask = processor.step(state, sampled)
+                token_column.append(token)
+                token_masks.append(mask)
 
             # Yield the token column
             yield token_column, token_masks

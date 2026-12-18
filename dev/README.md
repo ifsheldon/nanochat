@@ -24,6 +24,7 @@ Run commands from the repository root unless a guide says otherwise.
 - [DGX Spark RLM pretraining guide](RLM-training/pretrain/spark/SPARK_RLM.md) and [dated Spark pretraining experiments](RLM-training/pretrain/spark/SPARK_EXPERIMENTS.md)
 
 ### Supervised fine-tuning (SFT)
+- [SFT data plan for math and Python completion](SFT_DATA_PLAN.md) and [SmolTalk revision principles for GSM8K-related conversations](SMOLTALK_GSM8K_REVISION_PRINCIPLES.md)
 - [SFT settings, CLI options, single-pass uniform interleaving, and logged metrics](RLM-training/SFT/SFT_SETTINGS.md)
 - [Long conversations in SFT: mixture census, `4/12/24` mixing, and uniform epoch planning](RLM-training/SFT/LONG_CONVERSATIONS.md)
 - [SFT loss weighting: `global-token`, `group-token`, `microbatch`, and Nov 29 follow-up](RLM-training/SFT/LOSS_WEIGHTING.md)
@@ -46,13 +47,14 @@ Run commands from the repository root unless a guide says otherwise.
 ## Shared references
 
 - [Fedora Dev Container for inspecting training data](../.devcontainer/README.md)
+- [SmolTalk Small Plus on Hugging Face](https://huggingface.co/datasets/mapleL/SmolTalkSmallPlus), [release and filtered control](SFT_DATA_PLAN.md#reproduce-the-smoltalk-mixtures), and [revision principles](SMOLTALK_GSM8K_REVISION_PRINCIPLES.md)
 - [RLM model profiles: bundled profiles, seven-field spec, and validation](../model_profiles/README.md)
 - [Plot NanoChat and RLM training curves](../.agents/skills/plot-nanochat-training/SKILL.md), a project-local skill with optional original NanoChat comparisons.
 - [Project storage](PROJECT_STORAGE.md)
 - [HumanEval++ on Hugging Face](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus), [revision principles and validation](HUMANEVAL_PLUS_PLUS.md), [decisions for all 164 tasks](HUMANEVAL_PLUS_PLUS_OVERREVISION.md), and [first-pass findings and version comparisons](HUMANEVAL_PLUS_PLUS_REVIEW.md)
 - [GSM8K++ on Hugging Face](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus) and [eight recurring issues with worked examples](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/blob/main/ISSUE_TYPES.md)
 - [GSM8K++ revision principles](GSM8K_PLUS_PLUS_PRINCIPLES.md) and [English translation](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/blob/main/REVISION_PRINCIPLES.md)
-- [GSM8K++ release, examples, and per-question changes](GSM8K_PLUS_PLUS.md)
+- [GSM8K++ release, examples, and per-question changes](GSM8K_PLUS_PLUS.md) and [v1.1.0 training instructions](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/tree/v1.1.0/instructions)
 
 ## Upstream nanochat
 

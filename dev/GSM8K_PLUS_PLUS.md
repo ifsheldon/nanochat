@@ -4,7 +4,23 @@
 两版采用相同的训练集和测试集划分，保留原始行序、`question` 和 `answer` 两列、`<<算式=结果>>` 计算器标记和独立的 `#### 数值` 末行。
 修订遵循[最小改动原则](GSM8K_PLUS_PLUS_PRINCIPLES.md)，具体案例见[八类问题与实例](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/blob/5e28cf550044b55c2550723c36bd21ed9cee5b9d/ISSUE_TYPES.md)。
 
-## 发布结果
+## v1.1.0 训练指令
+
+2026 年 12 月 18 日发布的 [v1.1.0](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/tree/v1.1.0) 对应提交 `87f1d5415c28fe907aad9738d60cdb4c581b386a`。
+新增的 `instructions` 配置只有 [`train.parquet`](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/resolve/v1.1.0/instructions/train.parquet) 一个文件，默认配置仍为 `main`。
+`main` 和 `diff` 的四个文件与首版逐字节一致。
+
+每道训练题有 A、B、C、D 四条指令，共 29,892 行。
+A 只指定答案格式，B 还允许按需使用计算器，C 和 D 为同一题提供两条意图和措辞各异的指令。
+四版均要求单独一行输出 `#### 数值`，测试集没有配套指令。
+
+用 `(split, row, version)` 唯一定位一条指令，`row` 是同一版本 `main/train` 打乱前从 0 开始的行号。
+按 `placement` 将 `instruction` 放在题面之前或之后，中间用 `"\n\n"` 连接，原样保留 `answer`。
+`intent` 只用于分析和筛选。
+从公开文件按[加载示例](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/blob/v1.1.0/README.md#assemble-a-training-example)重建的 29,892 条样本均与本地审校版一致。
+生成和复核流程、意图分布及训练对照见 [SFT 数据计划](SFT_DATA_PLAN.md#frozen-instructions)。
+
+## 首版修订结果
 
 | 划分 | 总题数 | 复核题数 | 有修改 | 改题面 | 改推导 | 改末行 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -28,7 +44,7 @@ GSM8K++ 保留题目，将末行改为 `#### 10`，同时补充了等式两边�
 
 ## 原版与现版的 Parquet 差异
 
-复现实验时固定 `mapleL/GSM8KPlusPlus` 的版本 `5e28cf550044b55c2550723c36bd21ed9cee5b9d`。
+以下差异以 `mapleL/GSM8KPlusPlus` 首版 `5e28cf550044b55c2550723c36bd21ed9cee5b9d` 为准。
 `main` 配置包含修订后的完整数据，`diff` 配置的[训练集](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/blob/5e28cf550044b55c2550723c36bd21ed9cee5b9d/diff/train.parquet)和[测试集](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/blob/5e28cf550044b55c2550723c36bd21ed9cee5b9d/diff/test.parquet)仅收录有改动的题，按原始行号升序排列。
 每题一行，可按 `split` 和 `row` 对照两版内容。
 
@@ -65,8 +81,9 @@ PY
 
 ## 训练和评测口径
 
-发布时，项目的 [Base SFT](../scripts/chat_sft.py) 和 [RLM SFT](../scripts/rlm_sft.py) 仍读取 `openai/gsm8k`。
-SFT 验证使用原版测试集打乱后的前 420 道，已包含在完整测试集内。
+[Base 和 RLM 共用的 SFT 配方](../tasks/sft.py) 从同一固定版本读取 `main/train` 和 `instructions/train`，在打乱前按物理行号关联，每题使用 A、B、C、D 各一次。
+SFT 验证使用 GSM8K++ 测试集打乱后的前 420 道，已包含在完整的 1,319 道评测题内。
+验证和评测都只在题后加一次 B 版指令。
 比较模型时分别报告原版 GSM8K 和 GSM8K++ 的分数，并注明所用的训练数据版本、提示词和评分器。
 题面有改动时，需要用对应版本的题面重新生成回复。
 
@@ -80,4 +97,6 @@ SFT 验证使用原版测试集打乱后的前 420 道，已包含在完整测�
 | train | `ea82612ea9582142387730c793eb67d3b12849002bc0b7fa6f8efafa7351419d` | `f4a6f1f375c194d1cbc86496d71ba4175d9614d3875f059db583daaffc7896fc` |
 | test | `ee7b8da9e381df27b9e3f7758a159ab2bdaa4dbaa910546cbbc47e0cb44e4f59` | `ae6f1525cc3e0d6ef19d4f716c6b38ae3a13ef5da04312e82059095d06c72b86` |
 
-原版沿用 MIT 许可，新增修订、注释和文档采用 CC BY-SA 4.0，详见[许可和署名](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/blob/5e28cf550044b55c2550723c36bd21ed9cee5b9d/LICENSE)。
+v1.1.0 的 `instructions/train.parquet` 的 SHA-256 为 `18958d69d8597d6ec22cdddf93dc9dcc787ebb28900ebf4726838128bad2eef9`。
+
+原版沿用 MIT 许可，新增修订、注释、训练指令和文档采用 CC BY-SA 4.0，详见[许可和署名](https://huggingface.co/datasets/mapleL/GSM8KPlusPlus/blob/v1.1.0/LICENSE)。

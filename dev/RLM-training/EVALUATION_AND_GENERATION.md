@@ -43,7 +43,11 @@ Generation architecture (see [RLM inference contract](../RLM-architecture/RLM_DE
 
 ## ChatCORE evaluation for SFT checkpoints (`scripts.rlm_chat_eval`)
 
-`scripts.rlm_chat_eval` ([`scripts/rlm_chat_eval.py`](../../scripts/rlm_chat_eval.py)) defaults to `<run>/sft/checkpoints` and scores the five `ChatCORE` benchmarks (`ARC-Easy`, `ARC-Challenge`, `MMLU`, `GSM8K`, and `HumanEval`):
+The [RLM evaluator](../../scripts/rlm_chat_eval.py) defaults to `<run>/sft/checkpoints` and scores `ARC-Easy`, `ARC-Challenge`, `MMLU`, `GSM8K++` and `HumanEval++`.
+The [Base evaluator](../../scripts/chat_eval.py) uses the same suite.
+Use `-a 'ARC-Easy|ARC-Challenge|MMLU|GSM8K|HumanEval'` for the original benchmarks with the #43 instructions, or `-a 'GSM8K|HumanEval'` for those two tasks alone.
+Only a complete suite from one edition gets an aggregate score.
+Report the edition alongside the score and keep the outputs in separate files.
 
 ```bash
 NANOCHAT_RUN_NAME='<name>' uv run --no-sync python -m scripts.rlm_chat_eval \
@@ -55,22 +59,25 @@ NANOCHAT_RUN_NAME='<name>' uv run --no-sync python -m scripts.rlm_chat_eval \
 Evaluation mechanics:
 
 - **Categorical tasks** (`ARC-Easy`, `ARC-Challenge`, `MMLU`): group prompts by complete chunk count (`len // text_length`), consolidate full prompt chunks without padding via `forward_cycle(..., write_memory=True)`, and read choice-letter logits from the final `[memory][<EOM>][remainder]` position (or `[memory][<EOM>]` when prompt length is an exact multiple of `text_length`).
-- **Generative tasks** (`GSM8K`, `HumanEval`): use `RLMEngine` with intra-chunk `KVCache`, calculator tool state, and recurrent `text_length` rollover. `RustBPETokenizer.render_for_completion` ([`nanochat/tokenizer.py`](../../nanochat/tokenizer.py)) defaults to `max_tokens=None` so multi-cycle prompts longer than `2,048` tokens are never silently truncated before evaluation.
+- **Generative tasks** (`GSM8K++`, `HumanEval++` and their original editions) use `RLMEngine` with intra-chunk `KVCache`, calculator tool state, and recurrent `text_length` rollover. `RustBPETokenizer.render_for_completion` ([`nanochat/tokenizer.py`](../../nanochat/tokenizer.py)) defaults to `max_tokens=None` so multi-cycle prompts longer than `2,048` tokens are never silently truncated before evaluation.
 
 ### Generative prompts for Base and RLM
 
 [`scripts.chat_eval`](../../scripts/chat_eval.py) and [`scripts.rlm_chat_eval`](../../scripts/rlm_chat_eval.py) share the [ChatCORE instructions](../../tasks/chatcore.py).
 Each evaluator adds a blank line between the instruction and the original question when rendering the user message.
 
-**HumanEval** places this instruction before the original Python prompt.
+**HumanEval++ and HumanEval** place this instruction before the selected edition's Python prompt.
 
 > Complete the following Python function according to its docstring. Return the complete function implementation, including its signature, in a single Python code block. Do not include explanations or usage examples.
 
-**GSM8K** places this instruction after the question.
+**GSM8K++** uses instruction B after the question, exactly once in both validation and ChatCORE.
+
+> Use the calculator when needed. Write the final numerical answer on a separate line as `#### <answer>`.
+
+**Original GSM8K** uses the #43 instruction after the question.
 
 > Solve the problem step by step. Write your final numerical answer on a separate line in the format `#### <answer>`.
 
-Training examples and graders keep the original conversations.
-HumanEval reads imports from the beginning of the original prompt and runs the existing tests on the first extracted code block or the full completion if there is no block.
+HumanEval reads imports from the beginning of the unwrapped prompt and runs the selected edition's tests on the first extracted code block or the full completion if there is no block.
 GSM8K still grades the number after `#### ` and leaves calculator use optional.
 When comparing scores, record which prompts were used because earlier ChatCORE runs sent the original questions without these instructions.

@@ -9,7 +9,6 @@ torchrun --nproc_per_node=8 -m scripts.chat_eval -- -i sft -a ARC-Easy
 """
 
 import argparse
-from functools import partial
 import torch
 import torch.distributed as dist
 
@@ -17,11 +16,7 @@ from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0
 from nanochat.checkpoint_manager import load_model
 from nanochat.engine import Engine
 
-from tasks.chatcore import generative_eval_prompt
-from tasks.humaneval import HumanEval
-from tasks.mmlu import MMLU
-from tasks.arc import ARC
-from tasks.gsm8k import GSM8K
+from tasks.chatcore import PLUS_TASKS, build_task, compute_chatcore, generative_eval_prompt
 
 # -----------------------------------------------------------------------------
 # Distributed result aggregation with rank-error propagation
@@ -178,16 +173,7 @@ def run_categorical_eval(task_object, tokenizer, model, batch_size, max_problems
 def run_chat_eval(task_name, model, tokenizer, engine,
                    batch_size=1, num_samples=1, max_new_tokens=512, temperature=0.0, top_k=50,
                    max_problems=None):
-    # Create the evaluation object
-    task_module = {
-        'HumanEval': HumanEval,
-        'MMLU': partial(MMLU, subset="all", split="test"),
-        'ARC-Easy': partial(ARC, subset="ARC-Easy", split="test"),
-        'ARC-Challenge': partial(ARC, subset="ARC-Challenge", split="test"),
-        'GSM8K': partial(GSM8K, subset="main", split="test"),
-    }[task_name]
-    task_object = task_module()
-    # Run the evaluation
+    task_object = build_task(task_name)
     if task_object.eval_type == 'generative':
         acc = run_generative_eval(task_object, tokenizer, model, engine, num_samples, max_new_tokens, temperature, top_k, max_problems=max_problems)
     elif task_object.eval_type == 'categorical':
@@ -202,7 +188,7 @@ if __name__ == "__main__":
     # Parse command-line arguments
     parser = argparse.ArgumentParser()
     parser.add_argument('-i', '--source', type=str, required=True, help="Source of the model: sft|rl")
-    parser.add_argument('-a', '--task-name', type=str, default=None, help="Task name. Default = all tasks. Use | to split multiple tasks.")
+    parser.add_argument('-a', '--task-name', type=str, default=None, help="Defaults to ARC, MMLU, GSM8K++ and HumanEval++. Use | for multiple tasks or GSM8K|HumanEval for original benchmarks.")
     parser.add_argument('-t', '--temperature', type=float, default=0.0)
     parser.add_argument('-m', '--max-new-tokens', type=int, default=512)
     parser.add_argument('-n', '--num-samples', type=int, default=1)
@@ -221,15 +207,7 @@ if __name__ == "__main__":
         engine = Engine(model, tokenizer)
 
         # Get the tasks to evaluate on
-        all_tasks = ['ARC-Easy', 'ARC-Challenge', 'MMLU', 'GSM8K', 'HumanEval']
-        baseline_accuracies = {
-            'ARC-Easy': 0.25, # multiple choice 1 of 4 => 25%
-            'ARC-Challenge': 0.25, # multiple choice 1 of 4 => 25%
-            'MMLU': 0.25, # multiple choice 1 of 4 => 25%
-            'GSM8K': 0.0, # open-ended => 0%
-            'HumanEval': 0.0, # open-ended => 0%
-        }
-        task_names = all_tasks if args.task_name is None else args.task_name.split('|')
+        task_names = PLUS_TASKS if args.task_name is None else args.task_name.split('|')
 
         # Run all the task evaluations sequentially
         results = {}
@@ -247,16 +225,8 @@ if __name__ == "__main__":
             results[task_name] = acc
             print0(f"{task_name} accuracy: {100 * acc:.2f}%")
 
-        # calculate the ChatCORE metric if we can (similar to CORE, it's the mean centered accuracy)
-        # this way, ChatCORE ranges from 0 (at random baseline) to 1 (peak performance)
-        all_tasks_were_evaluated = all(task_name in results for task_name in all_tasks)
-        if all_tasks_were_evaluated:
-            centered_mean = 0
-            for task_name, acc in results.items():
-                baseline_acc = baseline_accuracies.get(task_name, 0.0)
-                centered_acc = (acc - baseline_acc) / (1.0 - baseline_acc)
-                centered_mean += centered_acc
-            chatcore_metric = centered_mean / len(results)
+        chatcore_metric = compute_chatcore(results)
+        if chatcore_metric is not None:
             print0(f"ChatCORE metric: {chatcore_metric:.4f}")
     finally:
         compute_cleanup()

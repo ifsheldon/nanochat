@@ -26,7 +26,9 @@ Hugging Face 首次发布版本为 [`f2d29596`](https://huggingface.co/datasets/
 
 34 道仅补测试的题各验证了至少一种原测放过、新测能识别的错误实现。另核对了修订题中可自动提取的 207 个示例，并复跑首轮的 13,056 个独立样本和第二轮的 215,699 个数值与边界检查，均通过。这些检查包含复用的输入，未加入正式评分。第 21 题对归一化结果逐项使用 `1e-12` 绝对容差。第 157 题的参考解对整数精确比较，对浮点平方和使用 `1e-12` 相对容差。
 
-发布目录为 `training_run/humaneval-plus-plus-release/HumanEvalPlusPlus/`。发布后匿名下载并核对全部 8 个文件，用 Datasets 加载两个配置，确认按差异表能够双向还原全部记录。项目评测器仍默认读取 OpenAI 原版。本轮没有运行模型评测。
+发布目录为 `training_run/humaneval-plus-plus-release/HumanEvalPlusPlus/`。发布后匿名下载并核对全部 8 个文件，用 Datasets 加载两个配置，确认按差异表能够双向还原全部记录。本轮没有运行模型评测。
+[Base 和 RLM 评测器](RLM-training/EVALUATION_AND_GENERATION.md#generative-prompts-for-base-and-rlm) 默认读取 HumanEval++ 的 164 道测试题，可用 `-a HumanEval` 选择 OpenAI 原版。
+两套测试题均不进入 SFT，后续的训练集将单独采用核验过的 SmolTalk Python 函数补全样本。
 
 ## 当前结论
 

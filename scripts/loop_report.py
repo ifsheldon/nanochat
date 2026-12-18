@@ -6,7 +6,7 @@ from statistics import mean
 import numpy as np
 
 from nanochat.paths import RunName, get_run_dir
-from scripts.rlm_chat_eval import ALL_TASKS, BASELINE_ACCURACIES, compute_chatcore
+from tasks.chatcore import ORIGINAL_TASKS as ALL_TASKS, BASELINE_ACCURACIES, compute_chatcore
 
 
 ROOT = get_run_dir(RunName("loop-retrofit-48"))

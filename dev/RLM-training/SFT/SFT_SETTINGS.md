@@ -7,6 +7,18 @@ Checkpoints are selected via the [unified RLM checkpoint selector](../CHECKPOINT
 
 Run `uv run --no-sync python -m scripts.rlm_sft --help` to inspect the current CLI.
 
+## Training and validation data
+
+[Base and RLM use one recipe](../../../tasks/sft.py) with [fixed dataset revisions](../../../tasks/releases.py).
+The default epoch contains 460,341 SmolTalk Small Plus conversations, three copies of 99,842 MMLU auxiliary examples and 29,892 GSM8K++ conversations.
+For each of 7,473 math problems the loader joins the new A, B, C and D instructions by source row before shuffling, preserving the published placement, calculator annotations and final answer.
+Four exposures already include every variant once.
+HumanEval++ has only a held-out test split, so Python function completion contributes zero extra examples in this release.
+
+When validation is enabled it uses 24,229 SmolTalk Small Plus conversations, 5,200 MMLU questions and 420 GSM8K++ questions with instruction B.
+These last two subsets also occur in the respective full ChatCORE tests.
+Use the [data preflight](EXPERIMENTS_TODO.md#plus-data-preflight) before the three H100 runs.
+
 ## CLI options
 
 | Option | Default | Meaning and constraints |
@@ -27,7 +39,7 @@ Run `uv run --no-sync python -m scripts.rlm_sft --help` to inspect the current C
 | `--eval-every N` | `50` | Evaluate held-out validation loss every `N` updates (and on `--save-every` / final steps); `-1` skips validation dataset construction and all validation including final evaluation |
 | `--eval-batches N` | One mix pattern (`sum(microbatches)`) | Positive number of held-out microbatches per validation pass (always computed as a global supervised-target mean) |
 | `--save-every N` | `50` | Model-only periodic checkpoint interval; `-1` saves only the final checkpoint (which always saves optimizer state too) |
-| `--mmlu-epochs`, `--gsm8k-epochs` | `3`, `4` | Nonnegative dataset repetitions in `TaskMixture([SmolTalk(train), MMLU x mmlu_epochs, GSM8K x gsm8k_epochs])` |
+| `--mmlu-epochs`, `--gsm8k-epochs` | `3`, `4` | MMLU auxiliary copies and GSM8K++ instructions per question. Zero omits that training source. GSM8K++ cycles through A, B, C, D in order. |
 | `--checkpoint-dir PATH` | `<run>/train/checkpoints` | Pretraining source checkpoint directory; `--step N` selects an exact numbered step, otherwise the newest complete checkpoint across numbered and `latest.pt` |
 | `--output-dir PATH` | `<run>/sft` | New owned output directory (must not already exist or be a symlink) |
 | `--device-type {cpu,cuda}` | `cuda` | Compute device |

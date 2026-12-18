@@ -15,13 +15,13 @@ from datetime import datetime
 
 from filelock import FileLock
 from nanochat.paths import configure_runtime_paths, get_datasets_dir, get_run_dir
+from tasks.chatcore import PLUS_TASKS as TASKS
 
 
 TAG = "spark-d24-bf16"
 TOTAL_BATCH = 1_048_576
 FINAL_STEP = 5568
 STAGES = ("prepare", "validate", "pretrain", "base-eval", "sft", "chat-eval")
-TASKS = ("ARC-Easy", "ARC-Challenge", "MMLU", "GSM8K", "HumanEval")
 
 
 def write_json(path, data):
@@ -39,7 +39,7 @@ def digest(path):
 
 
 def source_digest():
-    paths = [*Path("nanochat").glob("*.py"), *Path("scripts").glob("*.py"),
+    paths = [*Path("nanochat").glob("*.py"), *Path("scripts").glob("*.py"), *Path("tasks").glob("*.py"),
              Path("runs/runspark_d24.sh"), Path("runs/_common.sh"), Path("pyproject.toml"), Path("uv.lock")]
     fingerprint = hashlib.sha256()
     for path in sorted(paths):
@@ -150,13 +150,13 @@ class Pipeline:
         from scripts.base_eval import EVAL_BUNDLE_URL, place_eval_bundle
         from nanochat.common import download_file_with_lock
         for split in ("train", "test"):
-            SmolTalk(split=split)
-            GSM8K(subset="main", split=split)
+            SmolTalk(split=split, plus=True)
+            GSM8K(subset="main", split=split, plus=True)
         for split in ("auxiliary_train", "test"):
-            MMLU(subset="all", split=split)
+            MMLU(subset="all", split=split, pinned=True)
         for subset in ("ARC-Easy", "ARC-Challenge"):
             ARC(subset=subset, split="test")
-        HumanEval()
+        HumanEval(plus=True)
         if not (self.datasets_dir / "eval_bundle").exists():
             download_file_with_lock(EVAL_BUNDLE_URL, "eval_bundle.zip", postprocess_fn=place_eval_bundle)
         write_json(self.root / "data-inventory.json", self.inventory())
@@ -188,7 +188,7 @@ class Pipeline:
                     raise RuntimeError("Validation resume did not complete update 4")
                 self.run("scripts.spark_checkpoint_check", [str(self.checkpoint_dir("base", tag)), "4"])
                 inference = self.run("scripts.base_eval", ["--device-type=cuda", f"--model-tag={tag}", "--step=4", "--eval=sample"])
-                sft = self.run("scripts.chat_sft", ["--device-type=cuda", f"--model-tag={tag}", "--model-step=4",
+                sft = self.run("scripts.chat_sft", ["--device-type=cuda", "--crop-long-conversations", f"--model-tag={tag}", "--model-step=4",
                     "--num-iterations=2", "--eval-every=2", "--eval-tokens=32768", "--chatcore-every=-1", "--run=dummy"])
                 if self.complete_step("sft", tag) != 2:
                     raise RuntimeError("SFT validation did not perform exactly two optimizer updates")
@@ -255,7 +255,7 @@ class Pipeline:
         directory = self.checkpoint_dir("sft")
         if directory.exists() and any(directory.iterdir()):
             raise FileExistsError("Production SFT output exists; preserve it before explicitly restarting SFT")
-        self.run("scripts.chat_sft", ["--device-type=cuda", f"--model-tag={TAG}", f"--model-step={FINAL_STEP}",
+        self.run("scripts.chat_sft", ["--device-type=cuda", "--crop-long-conversations", f"--model-tag={TAG}", f"--model-step={FINAL_STEP}",
             "--num-iterations=-1", "--eval-every=100", "--eval-tokens=1048576", "--chatcore-every=-1", "--run=dummy"])
 
     def chat_eval(self):
@@ -275,7 +275,7 @@ class Pipeline:
                     write_json(self.root / "chat-results.json", scores)
                     break
                 except CommandFailure as exc:
-                    if not exc.metrics.get("oom") or batch == 1 or task in ("GSM8K", "HumanEval"):
+                    if not exc.metrics.get("oom") or batch == 1 or task in TASKS[3:]:
                         raise
         centered = [(value - (0.25 if task in TASKS[:3] else 0)) / (0.75 if task in TASKS[:3] else 1)
                     for task, value in scores.items()]

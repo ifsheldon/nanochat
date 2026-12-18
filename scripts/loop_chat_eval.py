@@ -13,8 +13,7 @@ import torch
 
 from nanochat import execution
 from scripts.loop_decode import decode
-from scripts.rlm_chat_eval import ALL_TASKS, _build_task, compute_chatcore
-from tasks.chatcore import generative_eval_prompt
+from tasks.chatcore import ORIGINAL_TASKS as ALL_TASKS, build_task, compute_chatcore, generative_eval_prompt
 from tasks.humaneval import HumanEval
 
 
@@ -137,7 +136,7 @@ def evaluate(model, tokenizer, output_dir: Path, *, tasks: list[str], limit: int
     try:
         with (output_dir / "chat_items.jsonl").open("x", encoding="utf-8", buffering=1) as items:
             for name in tasks:
-                task = _build_task(name)
+                task = build_task(name, pinned_mmlu=False)
                 indices = list(range(len(task)))
                 if 0 < limit < len(task):
                     random.Random(seed).shuffle(indices)

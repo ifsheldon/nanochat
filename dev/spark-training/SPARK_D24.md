@@ -72,6 +72,8 @@ Production pretraining evaluates validation BPB and saves checkpoints every 100 
 Its logged step line uses the upstream zero-based index; checkpoint steps count completed optimizer updates.
 Full CORE runs after pretraining, and full chat evaluation runs after the final SFT checkpoint is saved.
 SFT evaluates BPB every 100 updates and at completion.
+Fresh runs use the shared [Plus training mixture](../RLM-training/SFT/SFT_SETTINGS.md) and [Plus ChatCORE tasks](../RLM-training/EVALUATION_AND_GENERATION.md#generative-prompts-for-base-and-rlm).
+The historical results below used the original datasets.
 Training aborts on non-finite loss before applying the update, or when the configured system-memory threshold fails.
 There is no automatic production restart loop or automatic extension of the training horizon.
 

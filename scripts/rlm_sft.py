@@ -56,7 +56,8 @@ def parse_args(argv=None):
                         help="held-out microbatches per evaluation (default: one complete episode-mix pattern)")
     parser.add_argument("--save-every", type=int, default=50, help="model-only checkpoint interval; the final checkpoint also saves the optimizer (-1 = final only)")
     parser.add_argument("--mmlu-epochs", type=int, default=3)
-    parser.add_argument("--gsm8k-epochs", type=int, default=4)
+    parser.add_argument("--gsm8k-epochs", type=int, default=4,
+                        help="GSM8K++ exposures per question, cycling A/B/C/D (default: 4)")
     parser.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
@@ -122,10 +123,7 @@ def run(args):
     )
     from nanochat.sft_training import SFTProgress, sft_lr_multiplier
     from nanochat.training_runtime import check_training_memory
-    from tasks.common import TaskMixture
-    from tasks.gsm8k import GSM8K
-    from tasks.mmlu import MMLU
-    from tasks.smoltalk import SmolTalk
+    from tasks.sft import build_sft_datasets, training_revisions
 
     if COMPUTE_DTYPE not in (torch.bfloat16, torch.float32):
         raise ValueError("RLM SFT supports BF16 or FP32 compute")
@@ -190,19 +188,12 @@ def run(args):
     else:
         forward_cycle = model.forward_cycle
 
-    train_dataset = TaskMixture([
-        SmolTalk(split="train"),
-        *[MMLU(subset="all", split="auxiliary_train") for _ in range(args.mmlu_epochs)],
-        *[GSM8K(subset="main", split="train") for _ in range(args.gsm8k_epochs)],
-    ])
-    val_dataset = None
-    if args.eval_every > 0:
-        val_dataset = TaskMixture([
-            SmolTalk(split="test"),
-            MMLU(subset="all", split="test", stop=5200),
-            GSM8K(subset="main", split="test", stop=420),
-        ])
-    logger.info("Training mixture: %d conversations (MMLU x%d, GSM8K x%d)", len(train_dataset), args.mmlu_epochs, args.gsm8k_epochs)
+    train_dataset, val_dataset = build_sft_datasets(
+        args.mmlu_epochs, args.gsm8k_epochs, validate=args.eval_every > 0,
+    )
+    revisions = training_revisions(args.mmlu_epochs, args.gsm8k_epochs)
+    logger.info("Training mixture: %d conversations (SmolTalk Small Plus, MMLU x%d, GSM8K++ x%d), revisions %s",
+                len(train_dataset), args.mmlu_epochs, args.gsm8k_epochs, revisions)
 
     plan = plan_sft_epoch(
         train_dataset, tokenizer, text_length, args.episode_mix, args.total_batch_size,
@@ -249,6 +240,7 @@ def run(args):
         for name, value in vars(args).items() if name not in ("episode_mix", "loss_config")
     }
     sft_config.update({
+        "training_revisions": revisions,
         "episode_mix": [asdict(shape) for shape in args.episode_mix],
         "loss_weighting": args.loss_config.mode.value,
         "group_loss_weights": None if args.loss_config.group_weights is None else {

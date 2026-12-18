@@ -1,7 +1,6 @@
 """Evaluate an RLM chat (SFT) checkpoint on ChatCORE benchmarks."""
 
 import argparse
-from functools import partial
 import json
 import logging
 import math
@@ -10,15 +9,10 @@ from pathlib import Path
 import time
 
 from nanochat.paths import configure_runtime_paths, get_run_dir
-
-ALL_TASKS = ("ARC-Easy", "ARC-Challenge", "MMLU", "GSM8K", "HumanEval")
-BASELINE_ACCURACIES = {
-    "ARC-Easy": 0.25,
-    "ARC-Challenge": 0.25,
-    "MMLU": 0.25,
-    "GSM8K": 0.0,
-    "HumanEval": 0.0,
-}
+from tasks.chatcore import (
+    BASELINE_ACCURACIES, PLUS_TASKS as ALL_TASKS, build_task as _build_task,
+    compute_chatcore, generative_eval_prompt,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -33,22 +27,6 @@ def _parse_tasks(spec: str | None) -> tuple[str, ...]:
     if unknown:
         raise ValueError(f"Unknown ChatCORE task(s): {', '.join(unknown)}")
     return names
-
-
-def _build_task(task_name: str):
-    from tasks.arc import ARC
-    from tasks.gsm8k import GSM8K
-    from tasks.humaneval import HumanEval
-    from tasks.mmlu import MMLU
-
-    factories = {
-        "HumanEval": HumanEval,
-        "MMLU": partial(MMLU, subset="all", split="test"),
-        "ARC-Easy": partial(ARC, subset="ARC-Easy", split="test"),
-        "ARC-Challenge": partial(ARC, subset="ARC-Challenge", split="test"),
-        "GSM8K": partial(GSM8K, subset="main", split="test"),
-    }
-    return factories[task_name]()
 
 
 def run_categorical_eval(
@@ -117,7 +95,6 @@ def run_generative_eval(
     max_problems: int | None = None,
     step_hook=None,
 ) -> tuple[int, int]:
-    from tasks.chatcore import generative_eval_prompt
 
     num_problems = len(task_object) if max_problems is None else min(len(task_object), max_problems)
     num_passed = 0
@@ -151,16 +128,6 @@ def run_generative_eval(
     return num_passed, total
 
 
-def compute_chatcore(results: dict[str, float]) -> float | None:
-    if not all(task_name in results for task_name in ALL_TASKS):
-        return None
-    centered_total = 0.0
-    for task_name in ALL_TASKS:
-        baseline = BASELINE_ACCURACIES[task_name]
-        centered_total += (results[task_name] - baseline) / (1.0 - baseline)
-    return centered_total / len(ALL_TASKS)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -175,7 +142,7 @@ def main():
         "-a", "--task-name",
         type=str,
         default=None,
-        help="Task name(s). Default = all ChatCORE tasks. Use | to split multiple tasks.",
+        help="Defaults to ARC, MMLU, GSM8K++ and HumanEval++. Use | for multiple tasks or GSM8K|HumanEval for original benchmarks.",
     )
     parser.add_argument("-t", "--temperature", type=float, default=0.0)
     parser.add_argument("-m", "--max-new-tokens", type=int, default=512)

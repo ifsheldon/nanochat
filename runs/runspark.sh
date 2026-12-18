@@ -65,7 +65,7 @@ if [[ "$stage" == all || "$stage" == smoke ]]; then
     # Load the saved checkpoint in a fresh process and exercise inference.
     python -m scripts.base_eval --device-type=cuda --model-tag=spark-smoke-d6-torch214 \
         --device-batch-size=1 --split-tokens=16384 --max-per-task=16
-    python -m scripts.chat_sft --device-type=cuda --model-tag=spark-smoke-d6-torch214 \
+    python -m scripts.chat_sft --crop-long-conversations --device-type=cuda --model-tag=spark-smoke-d6-torch214 \
         --num-iterations=20 --eval-every=20 --eval-tokens=16384 \
         --chatcore-every=-1 --run=dummy
     python -m scripts.chat_cli --device-type=cuda --model-tag=spark-smoke-d6-torch214 \
@@ -81,7 +81,7 @@ if [[ "$stage" == all || "$stage" == demo ]]; then
 fi
 
 if [[ "$stage" == all || "$stage" == demo || "$stage" == sft ]]; then
-    python -m scripts.chat_sft --device-type=cuda --model-tag=spark-d6-torch214 \
+    python -m scripts.chat_sft --crop-long-conversations --device-type=cuda --model-tag=spark-d6-torch214 \
         --eval-every=200 --eval-tokens=524288 --num-iterations=1500 --run=dummy \
         --chatcore-every=1500 --chatcore-max-cat=16 --chatcore-max-sample=4
     python -m scripts.chat_cli --device-type=cuda --model-tag=spark-d6-torch214 \

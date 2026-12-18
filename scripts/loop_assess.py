@@ -21,7 +21,7 @@ from scripts.loop_chat_eval import evaluate
 from scripts.loop_study import (
     ROOT, SEEDS, candidates, followups, multiple_choice_dev, probe, score, setup, train_followups, write_result,
 )
-from scripts.rlm_chat_eval import ALL_TASKS
+from tasks.chatcore import ORIGINAL_TASKS as ALL_TASKS
 
 
 def selection():

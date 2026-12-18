@@ -41,10 +41,8 @@ from nanochat.flash_attention import HAS_FA3
 from nanochat.engine import Engine
 from scripts.chat_eval import run_chat_eval
 
-from tasks.common import TaskMixture
-from tasks.gsm8k import GSM8K
-from tasks.mmlu import MMLU
-from tasks.smoltalk import SmolTalk
+from tasks.chatcore import BASELINE_ACCURACIES, CATEGORICAL_TASKS, PLUS_TASKS, compute_chatcore
+from tasks.sft import build_sft_datasets, training_revisions
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -79,7 +77,7 @@ parser.add_argument("--chatcore-max-cat", type=int, default=-1, help="max proble
 parser.add_argument("--chatcore-max-sample", type=int, default=24, help="max problems per generative task for ChatCORE")
 # Data mixture
 parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs of MMLU in training mixture (teaches Multiple Choice)")
-parser.add_argument("--gsm8k-epochs", type=int, default=4, help="number of epochs of GSM8K in training mixture (teaches Math and Tool Use)")
+parser.add_argument("--gsm8k-epochs", type=int, default=4, help="GSM8K++ exposures per question, cycling A/B/C/D (default: 4)")
 parser.add_argument(
     "--crop-long-conversations",
     action=argparse.BooleanOptionalAction,
@@ -87,7 +85,10 @@ parser.add_argument(
     help="crop over-long conversations to max_seq_len + 1 on arrival so they do not clog the packing buffer",
 )
 args = parser.parse_args()
+if args.mmlu_epochs < 0 or args.gsm8k_epochs < 0:
+    parser.error("--mmlu-epochs and --gsm8k-epochs must be nonnegative")
 user_config = vars(args).copy()
+user_config["training_revisions"] = training_revisions(args.mmlu_epochs, args.gsm8k_epochs)
 # -----------------------------------------------------------------------------
 
 # Compute init
@@ -298,20 +299,13 @@ for group in optimizer.param_groups:
     group["initial_lr"] = group["lr"]
 
 # SFT data mixture and DataLoader
-train_tasks = [
-    SmolTalk(split="train"), # 460K rows of general conversations
-    *[MMLU(subset="all", split="auxiliary_train") for _ in range(args.mmlu_epochs)], # 100K rows per epoch
-    *[GSM8K(subset="main", split="train") for _ in range(args.gsm8k_epochs)], # 8K rows per epoch
-]
-train_dataset = TaskMixture(train_tasks)
-print0(f"Training mixture: {len(train_dataset):,} rows (MMLU x{args.mmlu_epochs}, GSM8K x{args.gsm8k_epochs})")
-val_dataset = None
-if args.eval_every > 0:
-    val_dataset = TaskMixture([
-        SmolTalk(split="test"), # 24K rows in test set
-        MMLU(subset="all", split="test", stop=5200), # 14K rows in test set, use only 5.2K to match the train ratios
-        GSM8K(subset="main", split="test", stop=420), # 1.32K rows in test set, use only 420 to match the train ratios
-    ]) # total: 24K + 5.2K + 0.42K ~= 29.6K rows
+train_dataset, val_dataset = build_sft_datasets(
+    args.mmlu_epochs, args.gsm8k_epochs, validate=args.eval_every > 0,
+)
+user_config["training_conversations"] = len(train_dataset)
+print0(f"Training mixture: {len(train_dataset):,} rows (SmolTalk Small Plus, MMLU x{args.mmlu_epochs}, "
+       f"GSM8K++ x{args.gsm8k_epochs}), revisions {user_config['training_revisions']}")
+
 # Keep prefetched data separate from completed optimizer progress.
 def sft_data_generator_bos_bestfit(split, buffer_size=100):
     assert split in {"train", "val"}, "split must be 'train' or 'val'"
@@ -382,25 +376,20 @@ while True:
     if args.chatcore_every > 0 and (last_step or (step > 0 and step % args.chatcore_every == 0)):
         model.eval()
         engine = Engine(orig_model, tokenizer)
-        all_tasks = ['ARC-Easy', 'ARC-Challenge', 'MMLU', 'GSM8K', 'HumanEval']
-        categorical_tasks = {'ARC-Easy', 'ARC-Challenge', 'MMLU'}
-        baseline_accuracies = {
-            'ARC-Easy': 0.25, 'ARC-Challenge': 0.25, 'MMLU': 0.25,
-            'GSM8K': 0.0, 'HumanEval': 0.0,
-        }
         task_results = {}
-        for task_name in all_tasks:
-            limit = args.chatcore_max_cat if task_name in categorical_tasks else args.chatcore_max_sample
+        for task_name in PLUS_TASKS:
+            limit = args.chatcore_max_cat if task_name in CATEGORICAL_TASKS else args.chatcore_max_sample
             max_problems = None if limit < 0 else limit  # -1 means no limit
             acc = run_chat_eval(task_name, orig_model, tokenizer, engine,
                                 batch_size=args.device_batch_size, max_problems=max_problems)
             task_results[task_name] = acc
             print0(f"  {task_name}: {100*acc:.2f}%")
         # Compute ChatCORE metrics (mean centered accuracy, ranges from 0=random to 1=perfect)
-        def centered_mean(tasks):
-            return sum((task_results[t] - baseline_accuracies[t]) / (1.0 - baseline_accuracies[t]) for t in tasks) / len(tasks)
-        chatcore = centered_mean(all_tasks)
-        chatcore_cat = centered_mean(categorical_tasks)
+        chatcore = compute_chatcore(task_results)
+        chatcore_cat = sum(
+            (task_results[t] - BASELINE_ACCURACIES[t]) / (1 - BASELINE_ACCURACIES[t])
+            for t in CATEGORICAL_TASKS
+        ) / len(CATEGORICAL_TASKS)
         print0(f"Step {step:05d} | ChatCORE: {chatcore:.4f} | ChatCORE_cat: {chatcore_cat:.4f}")
         wandb_run.log({
             "step": step,

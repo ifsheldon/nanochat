@@ -45,6 +45,7 @@ python -m scripts.base_eval --device-batch-size=1 --split-tokens=16384 --max-per
 
 # SFT (~10 minutes on my MacBook Pro M3 Max)
 python -m scripts.chat_sft \
+    --crop-long-conversations \
     --eval-every=200 \
     --eval-tokens=524288 \
     --num-iterations=1500 \

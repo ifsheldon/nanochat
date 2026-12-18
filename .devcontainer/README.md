@@ -16,6 +16,18 @@ devcontainer exec --workspace-folder . zsh
 In VS Code, use **Dev Containers: Reopen in Container**.
 The build context is limited to `.devcontainer/` so local datasets, checkpoints, and the host virtual environment stay out of the image.
 
+## Commit changes
+
+The host and container share the checkout, Git index, and current branch.
+On `devcontainer up`, the host exports only the effective Git `user.name` and `user.email` through a temporary file in the Git directory.
+On attachment, the container fills missing global identity settings in `/home/dev/.gitconfig` and removes the temporary file.
+Existing container settings survive rebuilds, and repository-local Git settings still take precedence.
+If either value is missing on the host, you can set it inside the container with `git config --global`.
+
+The setup does not copy the host Git configuration, provide a credential helper, or forward an SSH agent.
+For a session without credential forwarding, use the CLI commands above.
+The [VS Code Dev Containers extension](https://code.visualstudio.com/remote/advancedcontainers/sharing-git-credentials) can share host credentials independently.
+
 ## Inspect a dataset
 
 With the GSM8K training split present, run the following commands inside the container.

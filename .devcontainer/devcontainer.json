@@ -5,6 +5,8 @@
     "context": "."
   },
   "remoteUser": "dev",
+  "initializeCommand": ["sh", ".devcontainer/git-identity.sh", "export"],
+  "postAttachCommand": ["sh", ".devcontainer/git-identity.sh", "import"],
   "mounts": [
     "type=volume,source=nanochat-dev-home,target=/home/dev"
   ]

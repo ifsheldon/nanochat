@@ -65,11 +65,20 @@ Docker creates the named volume `nanochat-dev-home` at `/home/dev` for CLI crede
 Treat the volume as private and keep it when rebuilding.
 Removing it deletes the saved state, and expired or revoked credentials require a new login.
 
+On container creation, `onCreateCommand` runs the [official Codex installer](https://chatgpt.com/codex/install.sh) as `dev` after the home volume is mounted.
+It needs network access to resolve the latest stable release and installs the command at `~/.local/bin/codex`.
+The installer skips prompts and the creation command suppresses normal output while preserving errors.
+To update Codex in a running container, run the following in Zsh.
+
+```sh
+curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
+codex --version
+```
+
 To rebuild after changing the image, finish any running work and run the following on the host.
 
 ```sh
 devcontainer up --workspace-folder . --remove-existing-container
 ```
 
-The image supplies the CLI binaries on each rebuild.
 Docker seeds `~/.zshrc` and `~/.config/helix/languages.toml` only when the volume is empty, so later rebuilds preserve personal edits.

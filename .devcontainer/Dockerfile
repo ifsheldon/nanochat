@@ -1,17 +1,13 @@
-# Keep the native tools in the image, outside the persistent user home.
+# Bun and Claude Code live in the image. Codex installs into the mounted home.
 FROM scratch AS downloads-arm64
 ADD --checksum=sha256:18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84 \
     https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-aarch64.zip /bun.zip
-ADD --checksum=sha256:a805aa9d7e7310a6051f6277c71459cffecc2f17aa677ed883c59c40bb6a06a1 \
-    https://github.com/openai/codex/releases/download/rust-v0.178.0/codex-package-aarch64-unknown-linux-musl.tar.zst /codex.tar.zst
 ADD --checksum=sha256:d93afa15236be5901ac798ba8f4ca13b173cfb00b791386c0dad0146942ef92e \
     https://downloads.claude.ai/claude-code-releases/2.1.345/linux-arm64/claude.zst /claude.zst
 
 FROM scratch AS downloads-amd64
 ADD --checksum=sha256:94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb \
     https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip /bun.zip
-ADD --checksum=sha256:3da0545a06abce845d6d4fa13d1ef39e305abf243d0906f046b37771980c70e8 \
-    https://github.com/openai/codex/releases/download/rust-v0.178.0/codex-package-x86_64-unknown-linux-musl.tar.zst /codex.tar.zst
 ADD --checksum=sha256:6a14abf06806ea602b4c4d21f876d2c3cb5af0f8e1959b9e53db774283db6e5c \
     https://downloads.claude.ai/claude-code-releases/2.1.345/linux-x64/claude.zst /claude.zst
 
@@ -35,10 +31,8 @@ RUN uv venv --python /usr/bin/python3.10 "$VIRTUAL_ENV" \
 ENV PATH="$VIRTUAL_ENV/bin:$PATH" UV_PROJECT_ENVIRONMENT="$VIRTUAL_ENV" UV_NO_SYNC=1
 
 RUN --mount=from=downloads,target=/mnt/downloads \
-    mkdir -p /opt/codex /opt/oh-my-zsh \
+    mkdir -p /opt/oh-my-zsh \
     && tar --no-same-owner --no-same-permissions -xzf /mnt/downloads/oh-my-zsh.tar.gz -C /opt/oh-my-zsh --strip-components=1 \
-    && tar --no-same-owner --zstd -xf /mnt/downloads/codex.tar.zst -C /opt/codex \
-    && ln -s /opt/codex/bin/codex /usr/local/bin/codex \
     && zstd -d /mnt/downloads/claude.zst -o /usr/local/bin/claude \
     && unzip -j /mnt/downloads/bun.zip '*/bun' -d /usr/local/bin \
     && chmod 755 /usr/local/bin/claude /usr/local/bin/bun \
@@ -49,4 +43,5 @@ COPY helix/languages.toml /etc/skel/.config/helix/languages.toml
 RUN useradd --create-home --shell /usr/bin/zsh dev
 USER dev
 ENV HOME=/home/dev SHELL=/usr/bin/zsh EDITOR=hx VISUAL=hx LANG=C.UTF-8 TZ=Asia/Singapore
+ENV PATH="$HOME/.local/bin:$PATH"
 CMD ["zsh"]

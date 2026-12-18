@@ -6,6 +6,10 @@
   },
   "remoteUser": "dev",
   "initializeCommand": ["sh", ".devcontainer/git-identity.sh", "export"],
+  "onCreateCommand": [
+    "bash", "-o", "pipefail", "-c",
+    "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh >/dev/null"
+  ],
   "postAttachCommand": ["sh", ".devcontainer/git-identity.sh", "import"],
   "mounts": [
     "type=volume,source=nanochat-dev-home,target=/home/dev"

@@ -18,6 +18,9 @@ devcontainer exec --workspace-folder . zsh
 In VS Code, use **Dev Containers: Reopen in Container**.
 The build context is limited to `.devcontainer/` so local datasets, checkpoints, and the host virtual environment stay out of the image.
 
+To start a named Zellij session or reconnect to it, run `zellij attach --create inspect` inside the container.
+Press `Ctrl+o` followed by `d` to detach and leave the session running while the container stays up.
+
 ## Commit changes
 
 The host and container share the checkout, Git index, and current branch.
@@ -56,8 +59,8 @@ The image provides Python 3.10, Polars, PyArrow, DuckDB, IPython, Rich, and tikt
 Leave the host's `.venv` inactive and skip the training setup commands in the repository README.
 
 Zsh loads Oh My Zsh with Git, fzf, autosuggestions, and syntax highlighting.
-Use `hx` to edit files with ty and Ruff for Python, and `tmux` to keep an inspection running across terminal disconnects while the container is running.
-The image also includes Bun, Git LFS, jq, ripgrep, fd, bat, zstd, pv, and btop.
+Use `hx` to edit files with ty and Ruff for Python.
+The image also includes tmux, Bun, Git LFS, jq, ripgrep, fd, bat, zstd, pv, and btop.
 
 ## Sign in and rebuild
 

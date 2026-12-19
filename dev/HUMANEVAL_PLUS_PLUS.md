@@ -9,14 +9,15 @@
 
 | 配置与划分 | 条数 | 用途 |
 | --- | ---: | --- |
-| [`completion/test`](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0/completion/test) | 164 | 默认配置。保留 Python 题面、参考续写和评分字段，ChatCORE 在构造模型输入时添加一次 #43 指令。 |
+| [`completion/test`](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0/completion/test) | 164 | 默认配置。评分时按 `task_id` 取出原始 Python 题面开头的导入语句、入口函数名和测试代码。 |
 | [`conversation/train`](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0/conversation/train) | 512 | 从 SmolTalk 改编的函数补全对话，每条在数据集中只保存一份。 |
-| [`conversation/test`](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0/conversation/test) | 164 | 同一批测试题的对话版。按 `task_id` 对应到 `completion/test` 获取评分字段。 |
+| [`conversation/test`](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0/conversation/test) | 164 | Base 和 RLM 的 ChatCORE 评测输入。直接使用已含指令的用户消息。 |
 | [`diff/test`](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0/diff) | 93 | 首版修订的逐题对照和理由。 |
 
 `conversation` 的两个划分都已在用户消息中写入完整的 [#43 指令](RLM-training/EVALUATION_AND_GENERATION.md#generative-prompts-for-base-and-rlm)，助手消息用单个 Python 代码块给出完整实现。
-**直接用对话版评测时只把 `row["messages"][:1]` 送入模型，避免泄露参考答案。**
-不要再拼接指令，两个测试划分都不参加训练。
+**评测时只把 `row["messages"][:1]` 送入模型，避免泄露参考答案。**
+只有选择 OpenAI 原版 HumanEval 时，评测器才会在 Python 中添加该指令。
+两个测试划分都不参加训练。
 
 - [英文修订原则](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/blob/main/REVISION_PRINCIPLES.md)与[中文版](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/blob/main/REVISION_PRINCIPLES.zh-CN.md)记录适用范围、已确认的取舍和验证方法。
 - [问题分类](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/blob/main/ISSUE_TYPES.md)按八类问题举例，解释五种修改标签及各字段的交叉统计。

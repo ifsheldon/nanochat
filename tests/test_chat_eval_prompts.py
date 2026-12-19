@@ -11,6 +11,7 @@ from scripts import chat_eval, rlm_chat_eval
 from tasks.common import HubDataset
 from tasks.gsm8k import GSM8K
 from tasks.humaneval import HumanEval
+from tasks.releases import HUMANEVAL_PLUS, Release
 
 
 @pytest.fixture(scope="module")
@@ -56,6 +57,29 @@ def test_humaneval_instructs_model_but_grades_with_original_imports(monkeypatch,
     assert "single Python code block" in prompt
     assert f"\n\n{code}<|user_end|><|assistant_start|>" in prompt
     assert "n ** 0.5" not in prompt
+
+
+def test_humaneval_plus_uses_only_the_published_user_turn_and_grades_with_raw_imports(monkeypatch, evaluate):
+    code = 'from math import isqrt\n\ndef root(n):\n    """Return the integer square root."""\n'
+    # A distinct instruction catches any attempt to rebuild the prompt in Python.
+    user = f"Implement this function in a Python block.\n\n{code}"
+    splits = {
+        "conversation/test/00000.parquet": {"messages": [
+            {"role": "user", "content": user},
+            {"role": "assistant", "content": "Reference solution"},
+        ]},
+        "completion/test/00000.parquet": {
+            "prompt": code, "test": "def check(candidate):\n    assert candidate(15) == 3",
+        },
+    }
+
+    def load(release, name):
+        assert release == HUMANEVAL_PLUS
+        return HubDataset(pa.Table.from_pylist([dict(task_id="HumanEval/0", entry_point="root", **splits[name])]))
+
+    monkeypatch.setattr(Release, "load", load)
+    prompt = evaluate(HumanEval(plus=True), "```python\ndef root(n):\n    return isqrt(n)\n```")
+    assert prompt == f"<|bos|><|user_start|>{user}<|user_end|><|assistant_start|>"
 
 
 def test_gsm8k_appends_answer_format_only_at_evaluation(monkeypatch, evaluate):

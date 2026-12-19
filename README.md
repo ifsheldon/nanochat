@@ -141,8 +141,9 @@ Base and RLM SFT share a [fixed recipe](dev/RLM-training/SFT/SFT_SETTINGS.md#tra
 It combines [SmolTalk Small Plus v2.0.0](https://huggingface.co/datasets/mapleL/SmolTalkSmallPlus/tree/v2.0.0), MMLU, four instructed GSM8K++ variants per question and Python completion examples.
 [HumanEval++ v2.0.0](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0/conversation/train) stores each of the 512 Python conversations once in `conversation/train`.
 The [SFT loader](tasks/sft.py) includes each one four times when it shuffles the mixture, contributing 2,048 training examples.
-ChatCORE evaluates the 164 held-out tasks from the default `completion/test` split and [adds the instruction once](dev/RLM-training/EVALUATION_AND_GENERATION.md#generative-prompts-for-base-and-rlm).
-The same tasks in `conversation/test` already include the instruction and a full reference implementation. Pass only the user message to the model.
+For each of the 164 held-out HumanEval++ tasks, the [Base and RLM evaluators](dev/RLM-training/EVALUATION_AND_GENERATION.md#generative-prompts-for-base-and-rlm) send only the user message from `conversation/test` to the model.
+The published message already includes the instruction.
+The grader matches each `task_id` to `completion/test` for the original imports, entry point and tests.
 Use the [data check](dev/RLM-training/SFT/SFT_SETTINGS.md#plus-data-preflight) before the [five H100 runs in #49](https://github.com/ifsheldon/nanochat/issues/49).
 
 SFT packs complete conversations when possible and truncates the shortest oversized conversation only when none fits an empty row.

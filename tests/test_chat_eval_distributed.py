@@ -64,6 +64,7 @@ class _DummyEngine:
 
 class _FakeHumanEvalTask(HumanEval):
     def __init__(self, problems):
+        self.plus = False
         self.start = 0
         self.stop = None
         self.step = 1
@@ -98,11 +99,13 @@ def _humaneval_problems():
     return [
         {
             "messages": [{"role": "user", "content": "def add(a, b):\n"}],
+            "imports": "",
             "entry_point": "add",
             "test": "def check(candidate):\n    assert candidate(2, 3) == 5\n",
         },
         {
             "messages": [{"role": "user", "content": "def mul(a, b):\n"}],
+            "imports": "",
             "entry_point": "mul",
             "test": "def check(candidate):\n    assert candidate(2, 3) == 6\n",
         },

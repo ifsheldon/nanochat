@@ -37,13 +37,13 @@ def compute_chatcore(results: dict[str, float]) -> float | None:
 
 
 def generative_eval_prompt(task, conversation):
-    """Preserve the original example for grading, including HumanEval's leading imports."""
+    """Add instructions to the original benchmarks. Plus prompts are already complete."""
     from tasks.gsm8k import GSM8K
     from tasks.humaneval import HumanEval
 
     user, *rest = conversation["messages"]
     question = user["content"]
-    if isinstance(task, HumanEval):
+    if isinstance(task, HumanEval) and not task.plus:
         prompt = (
             "Complete the following Python function according to its docstring. "
             "Return the complete function implementation, including its signature, "

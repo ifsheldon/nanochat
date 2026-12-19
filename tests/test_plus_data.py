@@ -99,29 +99,57 @@ def test_invalid_instruction_join_is_rejected(monkeypatch, problem):
         _instructed_train(_dataset([{"question": "a"}, {"question": "b"}]), 4)
 
 
-def test_held_out_math_uses_b_once_and_python_grades_from_raw_completion(monkeypatch):
+def test_held_out_math_uses_b_once(monkeypatch):
     def load(release, *names):
-        assert all("test" in name for name in names)
-        if release == GSM8K_PLUS:
-            return _dataset([dict(question="Q", answer="#### 8")])
-        if release == HUMANEVAL_PLUS:
-            assert names == ("completion/test/00000.parquet",)
-            return _dataset([dict(prompt="from math import sqrt\n\ndef f(n):\n", canonical_solution="    return sqrt(n)",
-                                  entry_point="f", test="def check(f):\n    assert f(4) == 2")])
-        raise AssertionError(release)
+        assert release == GSM8K_PLUS and names == ("main/test/00000.parquet",)
+        return _dataset([dict(question="Q", answer="#### 8")])
 
     monkeypatch.setattr(Release, "load", load)
     math = build_task("GSM8K++")
     conversation = math[0]
     assert generative_eval_prompt(math, conversation)["messages"][0]["content"] == f"Q\n\n{STANDARD_INSTRUCTION}"
     assert math.evaluate(conversation, "#### 8") == 1
-    code = build_task("HumanEval++")
-    original = code[0]
-    user = generative_eval_prompt(code, original)["messages"][0]["content"]
-    assert user.count("Complete the following Python function") == 1
-    assert user.endswith(original["messages"][0]["content"])
-    assert "return sqrt" not in user and "assert f" not in user
-    assert code.evaluate(original, "```python\ndef f(n):\n    return sqrt(n)\n```")
+
+
+def test_humaneval_plus_matches_grading_by_task_id_across_reordered_splits(monkeypatch):
+    # Multiple benchmark tasks share the same entry point.
+    chats = [
+        dict(task_id=key, entry_point="f", messages=[
+            {"role": "user", "content": f"Implement {key}."},
+            {"role": "assistant", "content": "Reference answer"},
+        ])
+        for key in ("floor", "ceil")
+    ]
+    grading = [
+        dict(task_id=key, entry_point="f", prompt=f"from math import {key}\n\ndef f(x):\n",
+             test=f"def check(candidate):\n    assert candidate(1.5) == {expected}")
+        for key, expected in (("ceil", 2), ("floor", 1))
+    ]
+
+    def load(release, name):
+        assert release == HUMANEVAL_PLUS
+        return _dataset({"conversation/test/00000.parquet": chats, "completion/test/00000.parquet": grading}[name])
+
+    monkeypatch.setattr(Release, "load", load)
+    task = build_task("HumanEval++")
+    examples = [task[i] for i in range(len(task))]
+    by_prompt = {example["messages"][0]["content"]: example for example in examples}
+    for key, expected in (("floor", 1), ("ceil", 2)):
+        example = by_prompt[f"Implement {key}."]
+        program = task.grading_program(example, f"def f(x):\n    return {key}(x)")
+        assert program.startswith(f"from math import {key}\n")
+        assert f"assert candidate(1.5) == {expected}" in program
+
+
+@pytest.mark.parametrize("grading_ids", [("a", "a"), ("a", "c")])
+def test_humaneval_plus_rejects_duplicate_or_unmatched_task_ids(monkeypatch, grading_ids):
+    def load(release, name):
+        ids = ("a", "b") if name == "conversation/test/00000.parquet" else grading_ids
+        return _dataset([dict(task_id=key, prompt="", test="", entry_point="f") for key in ids])
+
+    monkeypatch.setattr(Release, "load", load)
+    with pytest.raises(ValueError, match="task_id"):
+        build_task("HumanEval++")
 
 
 def test_metrics_keep_legacy_and_revised_results_separate():

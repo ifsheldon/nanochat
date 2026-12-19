@@ -63,18 +63,19 @@ Evaluation mechanics:
 
 ### Generative prompts for Base and RLM
 
-[`scripts.chat_eval`](../../scripts/chat_eval.py) and [`scripts.rlm_chat_eval`](../../scripts/rlm_chat_eval.py) share the [ChatCORE instructions](../../tasks/chatcore.py).
-Each evaluator adds a blank line between the instruction and the original question when rendering the user message.
+[`scripts.chat_eval`](../../scripts/chat_eval.py) and [`scripts.rlm_chat_eval`](../../scripts/rlm_chat_eval.py) share the [ChatCORE prompt logic](../../tasks/chatcore.py).
+A blank line separates each instruction from the question.
 
 **HumanEval++ and HumanEval** place this instruction before the selected edition's Python prompt.
 
 > Complete the following Python function according to its docstring. Return the complete function implementation, including its signature, in a single Python code block. Do not include explanations or usage examples.
 
-For [HumanEval++ v2.0.0](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0), ChatCORE loads the 164 raw prompts and grading fields from the default `completion/test` split.
-The [task adapter](../../tasks/humaneval.py) keeps the raw prompt for import extraction while the model sees only the instructed user turn.
-The optional `conversation/test` view stores these same tasks as complete conversations, including the instruction and the assistant's reference implementation.
-If loading that view directly, send only `row["messages"][:1]` to the model and match `task_id` to `completion/test` for grading.
-Adding another instruction would duplicate the prompt, and sending both turns would reveal the answer.
+For [HumanEval++ v2.0.0](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0), both evaluators use the 164 user messages from `conversation/test` verbatim.
+Each message already includes the instruction.
+The model never sees the assistant's reference implementation.
+The [task adapter](../../tasks/humaneval.py) matches each `task_id` to a row in `completion/test` for grading.
+It extracts the leading imports from the raw Python prompt and uses the entry point and tests from that same row.
+For the original OpenAI HumanEval, ChatCORE adds the instruction in Python.
 
 **GSM8K++** uses instruction B after the question, exactly once in both validation and ChatCORE.
 

@@ -58,8 +58,16 @@ class HumanEval(Task):
 
     def __init__(self, *, plus=False, **kwargs):
         super().__init__(**kwargs)
+        self.plus = plus
         if plus:
-            data = HUMANEVAL_PLUS.load("completion/test/00000.parquet")
+            data = HUMANEVAL_PLUS.load("conversation/test/00000.parquet")
+            grading = HUMANEVAL_PLUS.load("completion/test/00000.parquet").table
+            # Function names can repeat, and the two splits may have different row orders.
+            fields = grading.select(["task_id", "prompt", "entry_point", "test"])
+            self.grading_by_id = {row["task_id"]: row for row in fields.to_pylist()}
+            ids = set(data.table["task_id"].to_pylist())
+            if len(ids) != len(data) or len(ids) != len(grading) or ids != self.grading_by_id.keys():
+                raise ValueError("HumanEval++ test splits must match one-to-one by task_id")
         else:
             data = load_hub_dataset("openai/openai_humaneval", subset="openai_humaneval", split="test")
         self.ds = data.shuffle(seed=42)
@@ -72,33 +80,29 @@ class HumanEval(Task):
         return len(self.ds)
 
     def get_example(self, index):
-        """ Get a single problem from the dataset. """
         row = self.ds[index]
-        prompt = row['prompt'] # prompts in HumanEval are the beginning of the program
-        solution = row['canonical_solution'] # the correct continuation of the program
-        entry_point = row['entry_point'] # the function to check
-        test = row['test'] # the test cases
-        complete_solution = f"{prompt}\n{solution}"
-        messages = [
-            {"role": "user", "content": prompt},
-            {"role": "assistant", "content": complete_solution},
-        ]
-        conversation = {
+        if self.plus:
+            messages = row["messages"]
+            grading = self.grading_by_id[row["task_id"]]
+        else:
+            grading = row
+            messages = [
+                {"role": "user", "content": row["prompt"]},
+                {"role": "assistant", "content": f"{row['prompt']}\n{row['canonical_solution']}"},
+            ]
+        return {
             "messages": messages,
-            "entry_point": entry_point, # needed during evaluation
-            "test": test, # needed during evaluation
+            "imports": extract_imports(grading["prompt"]),
+            "entry_point": grading["entry_point"],
+            "test": grading["test"],
         }
-        return conversation
 
     def grading_program(self, conversation, completion):
         """Prepare the candidate and tests for execution in the selected environment."""
-        # the prompt will contain the imports and the function signature
-        imports = extract_imports(conversation['messages'][0]['content'])
-        # the completion will usually contain the whole function
-        # but not always with the needed imports, so we manually append them
+        # Candidates can omit imports supplied in the original Python prefix.
         completion_code = extract_program(completion)
         return (
-            imports
+            conversation["imports"]
             + "\n\n"
             + completion_code
             + "\n\n"

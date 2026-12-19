@@ -113,6 +113,7 @@ def test_humaneval_evaluate_requires_real_check_completion():
     evaluator = HumanEval.__new__(HumanEval)
     conversation = {
         "messages": [{"role": "user", "content": "def add(a, b):\n"}],
+        "imports": "",
         "entry_point": "add",
         "test": "def check(candidate):\n    assert candidate(1, 2) == 3\n",
     }
@@ -171,6 +172,7 @@ def test_guard_setup_failure_raises_runtime_error(monkeypatch):
     evaluator = HumanEval.__new__(HumanEval)
     conversation = {
         "messages": [{"role": "user", "content": "def f():\n"}],
+        "imports": "",
         "entry_point": "f",
         "test": "def check(candidate):\n    assert candidate() == 1\n",
     }

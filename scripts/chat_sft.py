@@ -42,7 +42,7 @@ from nanochat.engine import Engine
 from scripts.chat_eval import run_chat_eval
 
 from tasks.chatcore import BASELINE_ACCURACIES, CATEGORICAL_TASKS, PLUS_TASKS, compute_chatcore
-from tasks.sft import build_sft_datasets, training_revisions
+from tasks.sft import PYTHON_COMPLETION_REPEATS, build_sft_datasets, training_revisions
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -89,6 +89,7 @@ if args.mmlu_epochs < 0 or args.gsm8k_epochs < 0:
     parser.error("--mmlu-epochs and --gsm8k-epochs must be nonnegative")
 user_config = vars(args).copy()
 user_config["training_revisions"] = training_revisions(args.mmlu_epochs, args.gsm8k_epochs)
+user_config["python_completion_repeats"] = PYTHON_COMPLETION_REPEATS
 # -----------------------------------------------------------------------------
 
 # Compute init
@@ -304,7 +305,8 @@ train_dataset, val_dataset = build_sft_datasets(
 )
 user_config["training_conversations"] = len(train_dataset)
 print0(f"Training mixture: {len(train_dataset):,} rows (SmolTalk Small Plus, MMLU x{args.mmlu_epochs}, "
-       f"GSM8K++ x{args.gsm8k_epochs}), revisions {user_config['training_revisions']}")
+       f"GSM8K++ x{args.gsm8k_epochs}, Python completion x{PYTHON_COMPLETION_REPEATS}), "
+       f"revisions {user_config['training_revisions']}")
 
 # Keep prefetched data separate from completed optimizer progress.
 def sft_data_generator_bos_bestfit(split, buffer_size=100):

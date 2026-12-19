@@ -10,7 +10,7 @@ from tasks.chatcore import ORIGINAL_TASKS, PLUS_TASKS, build_task, compute_chatc
 from tasks.common import HubDataset
 from tasks.gsm8k import STANDARD_INSTRUCTION, _instructed_train
 from tasks.releases import GSM8K_PLUS, HUMANEVAL_PLUS, MMLU_RELEASE, SMOLTALK_PLUS, Release
-from tasks.sft import build_sft_datasets
+from tasks.sft import build_sft_datasets, training_revisions
 
 
 def _instructions():
@@ -29,6 +29,10 @@ def _dataset(rows):
 
 def test_sft_join_preserves_prompt_target_pairs_tools_and_split_boundaries(monkeypatch):
     calls = []
+    python_messages = [
+        {"role": "user", "content": "Complete the following Python function ...\n\ndef f(n):\n"},
+        {"role": "assistant", "content": "```python\ndef f(n):\n    return n + 1\n```"},
+    ]
 
     def load(release, *names):
         calls.append((release, names))
@@ -38,6 +42,8 @@ def test_sft_join_preserves_prompt_target_pairs_tools_and_split_boundaries(monke
             ]}])
         if release == MMLU_RELEASE:
             return _dataset([dict(question="MC", choices=list("abcd"), answer=0, subject="history")])
+        if release == HUMANEVAL_PLUS:
+            return _dataset([dict(source_row=42, task_id=None, entry_point="f", messages=python_messages)])
         assert release == GSM8K_PLUS
         if names == ("instructions/train.parquet",):
             return _dataset(_instructions())
@@ -52,8 +58,11 @@ def test_sft_join_preserves_prompt_target_pairs_tools_and_split_boundaries(monke
         (MMLU_RELEASE, ("all/auxiliary_train-00000-of-00001.parquet",)),
         (GSM8K_PLUS, ("main/train/00000.parquet",)),
         (GSM8K_PLUS, ("instructions/train.parquet",)),
+        (HUMANEVAL_PLUS, ("conversation/train/00000.parquet",)),
     ]
-    assert len(train) == 1 + 3 + 8
+    assert training_revisions(3, 4) == {release.repo: release.revision for release, _ in calls}
+    assert len(train) == 1 + 3 + 8 + 4
+    assert sum(train[i] == {"messages": python_messages} for i in range(len(train))) == 4
     seen = Counter()
     for index in range(len(train)):
         user, assistant = train[index]["messages"]

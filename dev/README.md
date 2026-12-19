@@ -47,7 +47,7 @@ Run commands from the repository root unless a guide says otherwise.
 ## Shared references
 
 - [Fedora Dev Container for inspecting training data](../.devcontainer/README.md)
-- [SmolTalk Small Plus on Hugging Face](https://huggingface.co/datasets/mapleL/SmolTalkSmallPlus), [release and filtered control](SFT_DATA_PLAN.md#reproduce-the-smoltalk-mixtures), and [revision principles](SMOLTALK_GSM8K_REVISION_PRINCIPLES.md)
+- [SmolTalk Small Plus v2.0.0](https://huggingface.co/datasets/mapleL/SmolTalkSmallPlus/tree/v2.0.0), [training recipe](RLM-training/SFT/SFT_SETTINGS.md#training-and-validation-data), and [math revision principles](SMOLTALK_GSM8K_REVISION_PRINCIPLES.md)
 - [RLM model profiles: bundled profiles, seven-field spec, and validation](../model_profiles/README.md)
 - [Plot NanoChat and RLM training curves](../.agents/skills/plot-nanochat-training/SKILL.md), a project-local skill with optional original NanoChat comparisons.
 - [Project storage](PROJECT_STORAGE.md)

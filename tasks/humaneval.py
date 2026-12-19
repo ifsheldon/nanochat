@@ -1,8 +1,4 @@
-"""
-Evaluate the Chat model on HumanEval dataset.
-Btw this dataset is a misnomer and has nothing to do with humans.
-It is a coding benchmark.
-"""
+"""Python completion training conversations and held-out HumanEval benchmarks."""
 
 import re
 from nanochat.execution import execute_code
@@ -43,6 +39,20 @@ def extract_program(completion):
 
     # No code blocks found, return the whole completion
     return completion.strip()
+
+class PythonCompletion(Task):
+    """SmolTalk adaptations with the ChatCORE instruction and fenced solution already included."""
+
+    def __init__(self):
+        super().__init__()
+        self.ds = HUMANEVAL_PLUS.load("conversation/train/00000.parquet")
+
+    def num_examples(self):
+        return len(self.ds)
+
+    def get_example(self, index):
+        return {"messages": self.ds[index]["messages"]}
+
 
 class HumanEval(Task):
 

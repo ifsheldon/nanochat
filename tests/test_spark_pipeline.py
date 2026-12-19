@@ -110,7 +110,7 @@ def test_prepare_trains_only_missing_run_tokenizer_without_copying_old_cache(tmp
     monkeypatch.setattr(pipeline, "inventory", lambda: {"tokenizer": "verified"})
     monkeypatch.setattr(tokenizer_module, "get_tokenizer", lambda: SimpleNamespace(get_vocab_size=lambda: 32768))
     for module, name in ((tasks.smoltalk, "SmolTalk"), (tasks.mmlu, "MMLU"), (tasks.gsm8k, "GSM8K"),
-                         (tasks.arc, "ARC"), (tasks.humaneval, "HumanEval")):
+                         (tasks.arc, "ARC"), (tasks.humaneval, "HumanEval"), (tasks.humaneval, "PythonCompletion")):
         monkeypatch.setattr(module, name, lambda **kwargs: None)
     # If a future edit reintroduces automatic reuse of the old home cache, fail
     # before it can copy any file from that unrelated run.

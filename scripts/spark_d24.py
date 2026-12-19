@@ -146,7 +146,7 @@ class Pipeline:
         from tasks.mmlu import MMLU
         from tasks.gsm8k import GSM8K
         from tasks.arc import ARC
-        from tasks.humaneval import HumanEval
+        from tasks.humaneval import HumanEval, PythonCompletion
         from scripts.base_eval import EVAL_BUNDLE_URL, place_eval_bundle
         from nanochat.common import download_file_with_lock
         for split in ("train", "test"):
@@ -156,6 +156,7 @@ class Pipeline:
             MMLU(subset="all", split=split, pinned=True)
         for subset in ("ARC-Easy", "ARC-Challenge"):
             ARC(subset=subset, split="test")
+        PythonCompletion()
         HumanEval(plus=True)
         if not (self.datasets_dir / "eval_bundle").exists():
             download_file_with_lock(EVAL_BUNDLE_URL, "eval_bundle.zip", postprocess_fn=place_eval_bundle)

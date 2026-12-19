@@ -137,9 +137,13 @@ See the [RLM design](dev/RLM-architecture/RLM_DESIGN.md), the [local proposal re
 For pretraining on 1, 2, or 4 H100 80 GB or H100 NVL 94 GB GPUs on one host, with a compact embedding checkpoint, ordered capacity probes, automatic attention benchmarking, and resume across GPU counts, see the [H100 RLM guide](dev/RLM-training/pretrain/h100/H100_RLM.md).
 The launcher requires `--num-gpus {1,2,4}` for fresh runs and resume.
 
-Base and RLM SFT share a [fixed recipe](dev/RLM-training/SFT/SFT_SETTINGS.md#training-and-validation-data) with SmolTalk Small Plus, MMLU and four instructed GSM8K++ variants per question.
-The current HumanEval++ release is reserved for evaluation.
-For the three H100 comparisons, use the [data check and launch commands](dev/RLM-training/SFT/EXPERIMENTS_TODO.md#plus-data-preflight).
+Base and RLM SFT share a [fixed recipe](dev/RLM-training/SFT/SFT_SETTINGS.md#training-and-validation-data) of 791,807 conversations per epoch before packing.
+It combines [SmolTalk Small Plus v2.0.0](https://huggingface.co/datasets/mapleL/SmolTalkSmallPlus/tree/v2.0.0), MMLU, four instructed GSM8K++ variants per question and Python completion examples.
+[HumanEval++ v2.0.0](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0/conversation/train) stores each of the 512 Python conversations once in `conversation/train`.
+The [SFT loader](tasks/sft.py) includes each one four times when it shuffles the mixture, contributing 2,048 training examples.
+ChatCORE evaluates the 164 held-out tasks from the default `completion/test` split and [adds the instruction once](dev/RLM-training/EVALUATION_AND_GENERATION.md#generative-prompts-for-base-and-rlm).
+The same tasks in `conversation/test` already include the instruction and a full reference implementation. Pass only the user message to the model.
+Use the [data check](dev/RLM-training/SFT/SFT_SETTINGS.md#plus-data-preflight) before the [five H100 runs in #49](https://github.com/ifsheldon/nanochat/issues/49).
 
 SFT packs complete conversations when possible and truncates the shortest oversized conversation only when none fits an empty row.
 Examples without assistant targets inside the context window are excluded and counted toward dataset progress; a dataset cycle with no usable targets on a rank raises an error.

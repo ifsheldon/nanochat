@@ -48,8 +48,8 @@ W&B is disabled.
 | `validate` | Run two accumulated d24 updates, pause, resume to update four with the same horizon, inspect finite model/optimizer tensors, reload for inference, and run two accumulated SFT updates. |
 | `pretrain` | Start fresh production pretraining, or explicitly resume a complete checkpoint. |
 | `base-eval` | Run full CORE, 20,971,520-token BPB on each split, and standard generated samples. |
-| `sft` | Fine-tune the completed base checkpoint through one consumption-based epoch of SmolTalk, MMLU x3, and GSM8K x4. |
-| `chat-eval` | Run complete ARC-Easy, ARC-Challenge, MMLU, GSM8K, and HumanEval evaluations and write the final report. |
+| `sft` | Fine-tune the completed base checkpoint for one epoch of the [shared recipe](../RLM-training/SFT/SFT_SETTINGS.md#training-and-validation-data) with SmolTalk Small Plus, MMLU x3, GSM8K++ x4 and HumanEval++ `conversation/train` x4. |
+| `chat-eval` | Run complete ARC-Easy, ARC-Challenge, MMLU, GSM8K++ and HumanEval++ evaluations and write the final report. |
 | `all` | Run the six stages in order, stopping at the first failure. |
 
 Each stage can be run as `bash runs/runspark_d24.sh STAGE`.

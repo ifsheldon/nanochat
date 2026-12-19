@@ -123,7 +123,7 @@ def run(args):
     )
     from nanochat.sft_training import SFTProgress, sft_lr_multiplier
     from nanochat.training_runtime import check_training_memory
-    from tasks.sft import build_sft_datasets, training_revisions
+    from tasks.sft import PYTHON_COMPLETION_REPEATS, build_sft_datasets, training_revisions
 
     if COMPUTE_DTYPE not in (torch.bfloat16, torch.float32):
         raise ValueError("RLM SFT supports BF16 or FP32 compute")
@@ -192,8 +192,9 @@ def run(args):
         args.mmlu_epochs, args.gsm8k_epochs, validate=args.eval_every > 0,
     )
     revisions = training_revisions(args.mmlu_epochs, args.gsm8k_epochs)
-    logger.info("Training mixture: %d conversations (SmolTalk Small Plus, MMLU x%d, GSM8K++ x%d), revisions %s",
-                len(train_dataset), args.mmlu_epochs, args.gsm8k_epochs, revisions)
+    logger.info("Training mixture: %d conversations (SmolTalk Small Plus, MMLU x%d, GSM8K++ x%d, "
+                "Python completion x%d), revisions %s",
+                len(train_dataset), args.mmlu_epochs, args.gsm8k_epochs, PYTHON_COMPLETION_REPEATS, revisions)
 
     plan = plan_sft_epoch(
         train_dataset, tokenizer, text_length, args.episode_mix, args.total_batch_size,
@@ -241,6 +242,7 @@ def run(args):
     }
     sft_config.update({
         "training_revisions": revisions,
+        "python_completion_repeats": PYTHON_COMPLETION_REPEATS,
         "episode_mix": [asdict(shape) for shape in args.episode_mix],
         "loss_weighting": args.loss_config.mode.value,
         "group_loss_weights": None if args.loss_config.group_weights is None else {

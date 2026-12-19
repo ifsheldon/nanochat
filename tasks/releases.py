@@ -28,7 +28,7 @@ class Release:
         return HubDataset(pa.concat_tables([pq.read_table(path) for path in paths]))
 
 
-SMOLTALK_PLUS = Release("mapleL/SmolTalkSmallPlus", "9ba3e4a1f9960d7f50c27d10258f98a398824873")
+SMOLTALK_PLUS = Release("mapleL/SmolTalkSmallPlus", "d8eb275370fa7a198af7b74b351141a0a8bfd104")
 GSM8K_PLUS = Release("mapleL/GSM8KPlusPlus", "87f1d5415c28fe907aad9738d60cdb4c581b386a")
 HUMANEVAL_PLUS = Release("mapleL/HumanEvalPlusPlus", "424f6623b534313b842290c2db6b967d078368fa")
 MMLU_RELEASE = Release("cais/mmlu", "c30699e8356da336a370243923dbaf21066bb9fe")

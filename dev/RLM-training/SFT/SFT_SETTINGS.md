@@ -10,14 +10,44 @@ Run `uv run --no-sync python -m scripts.rlm_sft --help` to inspect the current C
 ## Training and validation data
 
 [Base and RLM use one recipe](../../../tasks/sft.py) with [fixed dataset revisions](../../../tasks/releases.py).
-The default epoch contains 460,341 SmolTalk Small Plus conversations, three copies of 99,842 MMLU auxiliary examples and 29,892 GSM8K++ conversations.
+The default epoch contains 791,807 conversations before packing.
+It includes 460,341 SmolTalk Small Plus v2.0.0 conversations, three copies of 99,842 MMLU auxiliary examples, 29,892 GSM8K++ conversations and 2,048 Python completions.
 For each of 7,473 math problems the loader joins the new A, B, C and D instructions by source row before shuffling, preserving the published placement, calculator annotations and final answer.
 Four exposures already include every variant once.
-HumanEval++ has only a held-out test split, so Python function completion contributes zero extra examples in this release.
+The [HumanEval++ v2.0.0 training split](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0/conversation/train) stores each of the 512 Python conversations once.
+The [shared loader](../../../tasks/sft.py) uses `PYTHON_COMPLETION_REPEATS = 4` to include each conversation four times per epoch before shuffling.
+Each conversation pairs the [#43 instruction](../EVALUATION_AND_GENERATION.md#generative-prompts-for-base-and-rlm) and function prompt with one complete implementation in a Python code block.
+All 164 benchmark tasks in `completion/test` and their copies in `conversation/test` stay out of training and validation.
 
 When validation is enabled it uses 24,229 SmolTalk Small Plus conversations, 5,200 MMLU questions and 420 GSM8K++ questions with instruction B.
 These last two subsets also occur in the respective full ChatCORE tests.
-Use the [data preflight](EXPERIMENTS_TODO.md#plus-data-preflight) before the three H100 runs.
+
+### Plus data preflight
+
+Run this check from the repository root before the five SFT runs in [#49](https://github.com/ifsheldon/nanochat/issues/49).
+Use the same Git commit and four dataset revisions for every run in the comparison.
+
+```bash
+uv run --no-sync python - <<'PY'
+from collections import Counter
+from tasks.chatcore import build_task
+from tasks.sft import build_sft_datasets, training_revisions
+
+train, val = build_sft_datasets(3, 4, validate=True)
+assert train.lengths == [460341, 99842, 99842, 99842, 29892, 512, 512, 512, 512]
+assert val.lengths == [24229, 5200, 420]
+variants = Counter(train.tasks[4].ds.table["version"].to_pylist())
+assert variants == {v: 7473 for v in "ABCD"}
+assert len(build_task("GSM8K++")) == 1319
+assert len(build_task("HumanEval++")) == 164
+print(training_revisions(3, 4))
+print(len(train), len(val), variants)
+PY
+```
+
+Expect 791,807 training conversations and 29,849 validation conversations.
+Base saves `training_revisions` and `python_completion_repeats` in the checkpoint's `user_config`.
+RLM saves the same fields under `sft_config` in `run.json`.
 
 ## CLI options
 

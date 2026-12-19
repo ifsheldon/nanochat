@@ -121,6 +121,7 @@ def local_pretraining(monkeypatch):
     monkeypatch.setattr(smoltalk, "SmolTalk", LocalConversations)
     monkeypatch.setattr(mmlu, "MMLU", LocalConversations)
     monkeypatch.setattr(gsm8k, "GSM8K", LocalConversations)
+    monkeypatch.setattr("tasks.humaneval.PythonCompletion", list)
     monkeypatch.delenv("NANOCHAT_MIN_SYSTEM_AVAILABLE_GB", raising=False)
     monkeypatch.delenv("NANOCHAT_CHECKPOINT_RESERVE_GB", raising=False)
     # Preserve the optimizer's compiled fullgraph functions without building
@@ -514,6 +515,7 @@ def test_sft_default_selector_loads_newer_latest_with_matching_optimizer_from_si
     monkeypatch.setattr(smoltalk, "SmolTalk", LocalConversations)
     monkeypatch.setattr(mmlu, "MMLU", LocalConversations)
     monkeypatch.setattr(gsm8k, "GSM8K", LocalConversations)
+    monkeypatch.setattr("tasks.humaneval.PythonCompletion", list)
 
     def make_ckpt(step, fill_val):
         torch.manual_seed(100 + step)

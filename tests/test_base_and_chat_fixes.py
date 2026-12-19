@@ -457,6 +457,7 @@ def _patch_sft_tasks_and_loader(monkeypatch, *, fail_on_val_factory=False, eval_
     monkeypatch.setattr(smoltalk_module, "SmolTalk", make_smoltalk)
     monkeypatch.setattr(mmlu_module, "MMLU", make_mmlu)
     monkeypatch.setattr(gsm8k_module, "GSM8K", make_gsm8k)
+    monkeypatch.setattr("tasks.humaneval.PythonCompletion", lambda: _FakeTask(2))
 
     def fake_sft_loader(dataset, tok, bs, seq_len, device, rank=0, world_size=1, buffer_size=100, crop_long_conversations=True):
         consumed = 0

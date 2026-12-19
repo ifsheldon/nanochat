@@ -49,7 +49,7 @@ class HumanEval(Task):
     def __init__(self, *, plus=False, **kwargs):
         super().__init__(**kwargs)
         if plus:
-            data = HUMANEVAL_PLUS.load("main/test/00000.parquet")
+            data = HUMANEVAL_PLUS.load("completion/test/00000.parquet")
         else:
             data = load_hub_dataset("openai/openai_humaneval", subset="openai_humaneval", split="test")
         self.ds = data.shuffle(seed=42)

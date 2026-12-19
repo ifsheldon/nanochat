@@ -15,7 +15,7 @@ def training_revisions(mmlu_epochs: int, gsm8k_epochs: int) -> dict[str, str]:
 
 
 def build_sft_datasets(mmlu_epochs: int, gsm8k_epochs: int, *, validate: bool):
-    """Load one shuffled mixture. HumanEval++ currently has only a test split."""
+    """Mix training conversations and keep all HumanEval benchmark tasks out of SFT."""
     tasks = [smoltalk.SmolTalk(split="train", plus=True)]
     if mmlu_epochs:
         auxiliary = mmlu.MMLU(subset="all", split="auxiliary_train", pinned=True)

@@ -30,5 +30,5 @@ class Release:
 
 SMOLTALK_PLUS = Release("mapleL/SmolTalkSmallPlus", "9ba3e4a1f9960d7f50c27d10258f98a398824873")
 GSM8K_PLUS = Release("mapleL/GSM8KPlusPlus", "87f1d5415c28fe907aad9738d60cdb4c581b386a")
-HUMANEVAL_PLUS = Release("mapleL/HumanEvalPlusPlus", "f2d29596b0a8b543ba5b85f89bd191be179b8dfa")
+HUMANEVAL_PLUS = Release("mapleL/HumanEvalPlusPlus", "424f6623b534313b842290c2db6b967d078368fa")
 MMLU_RELEASE = Release("cais/mmlu", "c30699e8356da336a370243923dbaf21066bb9fe")

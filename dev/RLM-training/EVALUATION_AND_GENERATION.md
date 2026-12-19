@@ -70,6 +70,12 @@ Each evaluator adds a blank line between the instruction and the original questi
 
 > Complete the following Python function according to its docstring. Return the complete function implementation, including its signature, in a single Python code block. Do not include explanations or usage examples.
 
+For [HumanEval++ v2.0.0](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0), ChatCORE loads the 164 raw prompts and grading fields from the default `completion/test` split.
+The [task adapter](../../tasks/humaneval.py) keeps the raw prompt for import extraction while the model sees only the instructed user turn.
+The optional `conversation/test` view stores these same tasks as complete conversations, including the instruction and the assistant's reference implementation.
+If loading that view directly, send only `row["messages"][:1]` to the model and match `task_id` to `completion/test` for grading.
+Adding another instruction would duplicate the prompt, and sending both turns would reveal the answer.
+
 **GSM8K++** uses instruction B after the question, exactly once in both validation and ChatCORE.
 
 > Use the calculator when needed. Write the final numerical answer on a separate line as `#### <answer>`.

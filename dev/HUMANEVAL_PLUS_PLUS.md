@@ -4,20 +4,32 @@
 
 ## 公开版本
 
-Hugging Face 首次发布版本为 [`f2d29596`](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/f2d29596b0a8b543ba5b85f89bd191be179b8dfa)。`main` 和 `diff` 两个配置均只有 `test` 划分。复现实验时请用同一个完整提交号加载两份数据。
+[HumanEval++ v2.0.0](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0) 将[首版](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/f2d29596b0a8b543ba5b85f89bd191be179b8dfa)的默认配置从 `main` 改名为 `completion`，保留原有的测试题和差异表，新增 `conversation` 配置。
+[训练和评测代码](../tasks/releases.py)按完整提交号读取同一版本。
+
+| 配置与划分 | 条数 | 用途 |
+| --- | ---: | --- |
+| [`completion/test`](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0/completion/test) | 164 | 默认配置。保留 Python 题面、参考续写和评分字段，ChatCORE 在构造模型输入时添加一次 #43 指令。 |
+| [`conversation/train`](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0/conversation/train) | 512 | 从 SmolTalk 改编的函数补全对话，每条在数据集中只保存一份。 |
+| [`conversation/test`](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0/conversation/test) | 164 | 同一批测试题的对话版。按 `task_id` 对应到 `completion/test` 获取评分字段。 |
+| [`diff/test`](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/tree/v2.0.0/diff) | 93 | 首版修订的逐题对照和理由。 |
+
+`conversation` 的两个划分都已在用户消息中写入完整的 [#43 指令](RLM-training/EVALUATION_AND_GENERATION.md#generative-prompts-for-base-and-rlm)，助手消息用单个 Python 代码块给出完整实现。
+**直接用对话版评测时只把 `row["messages"][:1]` 送入模型，避免泄露参考答案。**
+不要再拼接指令，两个测试划分都不参加训练。
 
 - [英文修订原则](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/blob/main/REVISION_PRINCIPLES.md)与[中文版](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/blob/main/REVISION_PRINCIPLES.zh-CN.md)记录适用范围、已确认的取舍和验证方法。
 - [问题分类](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/blob/main/ISSUE_TYPES.md)按八类问题举例，解释五种修改标签及各字段的交叉统计。
-- [许可文件](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/blob/main/LICENSE)保留上游 MIT 声明。题目、参考解和测试均采用 MIT，包括差异表中的原版和修订版记录。修订注释和文档采用 CC BY-SA 4.0。
+- [许可文件](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/blob/v2.0.0/LICENSE)保留上游 MIT 声明。基准题目、参考解和测试均采用 MIT，包括差异表中的原版和修订版记录。训练对话采用 Apache 2.0，修订注释和文档采用 CC BY-SA 4.0。
 
 ## 修订产物与验证
 
 三位 GPT-6.3 Astra 子代理按原始题号分组修订，0 至 51、52 至 103、104 至 163 三组分别改了 31、30、32 题。合并时按 `task_id` 匹配，核对原文、可修改的字段及第 22、75、102 题的确认稿。
 
-| 本地文件 | 内容 |
+| 修订产物 | 内容 |
 | --- | --- |
-| `datasets/task_data/HumanEval++/main/test/00000.parquet` | 全部 164 道 Python 题，保留原始顺序、五个字段、入口名和参数。 |
-| `datasets/task_data/HumanEval++/diff/test.parquet` | 93 条改动，按原始题号排序。`row` 是从零开始的原行号，`original` 和 `revised` 各含五个字段，`interpretation` 和 `rationale` 分别记录题意和理由。 |
+| [`completion/test/00000.parquet`](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/blob/v2.0.0/completion/test/00000.parquet) | 全部 164 道 Python 题，保留原始顺序、五个字段、入口名和参数。 |
+| [`diff/test.parquet`](https://huggingface.co/datasets/mapleL/HumanEvalPlusPlus/blob/v2.0.0/diff/test.parquet) | 93 条改动，按原始题号排序。`row` 是从零开始的原行号，`original` 和 `revised` 各含五个字段，`interpretation` 和 `rationale` 分别记录题意和理由。 |
 | `training_run/humaneval-audit-20261218/results/revision_checks.json` | 两套测试的逐题结果、可解析示例、独立检查、改动统计和文件哈希。 |
 
 按 `changed_fields` 统计，36 题改了题面或示例，21 题改了参考解，62 题改了测试。每题可涉及多个字段。`change_types` 区分题面纠错、明确约定、修参考解、修测试和补测试。下表的首要行动每题只计一次。
@@ -26,9 +38,9 @@ Hugging Face 首次发布版本为 [`f2d29596`](https://huggingface.co/datasets/
 
 34 道仅补测试的题各验证了至少一种原测放过、新测能识别的错误实现。另核对了修订题中可自动提取的 207 个示例，并复跑首轮的 13,056 个独立样本和第二轮的 215,699 个数值与边界检查，均通过。这些检查包含复用的输入，未加入正式评分。第 21 题对归一化结果逐项使用 `1e-12` 绝对容差。第 157 题的参考解对整数精确比较，对浮点平方和使用 `1e-12` 相对容差。
 
-发布目录为 `training_run/humaneval-plus-plus-release/HumanEvalPlusPlus/`。发布后匿名下载并核对全部 8 个文件，用 Datasets 加载两个配置，确认按差异表能够双向还原全部记录。本轮没有运行模型评测。
+首版发布目录为 `training_run/humaneval-plus-plus-release/HumanEvalPlusPlus/`。发布后匿名下载并核对全部 8 个文件，用 Datasets 加载两个配置，确认按差异表能够双向还原全部记录。本轮没有运行模型评测。
 [Base 和 RLM 评测器](RLM-training/EVALUATION_AND_GENERATION.md#generative-prompts-for-base-and-rlm) 默认读取 HumanEval++ 的 164 道测试题，可用 `-a HumanEval` 选择 OpenAI 原版。
-两套测试题均不进入 SFT，后续的训练集将单独采用核验过的 SmolTalk Python 函数补全样本。
+两套测试题均不进入 SFT。
 
 ## 当前结论
 

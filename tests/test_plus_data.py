@@ -90,13 +90,13 @@ def test_invalid_instruction_join_is_rejected(monkeypatch, problem):
         _instructed_train(_dataset([{"question": "a"}, {"question": "b"}]), 4)
 
 
-def test_held_out_math_uses_b_once_and_python_stays_in_test(monkeypatch):
+def test_held_out_math_uses_b_once_and_python_grades_from_raw_completion(monkeypatch):
     def load(release, *names):
         assert all("test" in name for name in names)
         if release == GSM8K_PLUS:
             return _dataset([dict(question="Q", answer="#### 8")])
         if release == HUMANEVAL_PLUS:
-            assert names == ("main/test/00000.parquet",)
+            assert names == ("completion/test/00000.parquet",)
             return _dataset([dict(prompt="from math import sqrt\n\ndef f(n):\n", canonical_solution="    return sqrt(n)",
                                   entry_point="f", test="def check(f):\n    assert f(4) == 2")])
         raise AssertionError(release)
@@ -109,7 +109,8 @@ def test_held_out_math_uses_b_once_and_python_stays_in_test(monkeypatch):
     code = build_task("HumanEval++")
     original = code[0]
     user = generative_eval_prompt(code, original)["messages"][0]["content"]
-    assert user.startswith("Complete the following Python function")
+    assert user.count("Complete the following Python function") == 1
+    assert user.endswith(original["messages"][0]["content"])
     assert "return sqrt" not in user and "assert f" not in user
     assert code.evaluate(original, "```python\ndef f(n):\n    return sqrt(n)\n```")
 

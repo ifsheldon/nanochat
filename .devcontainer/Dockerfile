@@ -21,8 +21,8 @@ ADD --checksum=sha256:6a81f128901457a26c0c263e1d913446fe474a8ba63b5d8e3b2c01e1a8
 
 FROM registry.fedoraproject.org/fedora:45
 RUN dnf -y --setopt=install_weak_deps=False install \
-        bat btop curl fd-find findutils fzf git git-lfs gzip \
-        helix helix-parsers helix-themes jq less \
+        bat btop chromium-headless curl fd-find findutils fzf git git-lfs gzip \
+        google-noto-sans-sc-fonts helix helix-parsers helix-themes jq less libseccomp \
         openssh-clients procps-ng pv python3.10 ripgrep ruff shadow-utils sudo \
         tar tmux tree ty tzdata unzip uv wget2-wget which zsh \
         zsh-autosuggestions zsh-syntax-highlighting zstd \
@@ -31,7 +31,7 @@ RUN dnf -y --setopt=install_weak_deps=False install \
 # Match the repository's Python version without syncing its training dependencies.
 ENV VIRTUAL_ENV=/opt/analysis
 RUN uv venv --python /usr/bin/python3.10 "$VIRTUAL_ENV" \
-    && uv pip install --no-cache polars pyarrow duckdb==1.5.6 duckdb-cli==1.5.6 ipython rich tiktoken
+    && uv pip install --no-cache polars pyarrow duckdb==1.5.6 duckdb-cli==1.5.6 ipython rich tiktoken rustbpe==0.1.0
 ENV PATH="$VIRTUAL_ENV/bin:$PATH" UV_PROJECT_ENVIRONMENT="$VIRTUAL_ENV" UV_NO_SYNC=1
 
 RUN --mount=from=downloads,target=/mnt/downloads \

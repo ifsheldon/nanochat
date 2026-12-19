@@ -25,6 +25,8 @@ Run commands from the repository root unless a guide says otherwise.
 
 ### Supervised fine-tuning (SFT)
 - [SFT data plan for math and Python completion](SFT_DATA_PLAN.md) and [SmolTalk revision principles for GSM8K-related conversations](SMOLTALK_GSM8K_REVISION_PRINCIPLES.md)
+- [Verify the first SmolTalk Python review](../.devcontainer/README.md#verify-the-first-smoltalk-python-review) in the original review workspace.
+  The local notes in `dev/` include `SMOLTALK_PYTHON_REVISION_PRINCIPLES.md`, `SMOLTALK_PYTHON_PENDING.md` and `SMOLTALK_PYTHON_HANDOFF.md`.
 - [SFT settings, CLI options, single-pass uniform interleaving, and logged metrics](RLM-training/SFT/SFT_SETTINGS.md)
 - [Long conversations in SFT: mixture census, `4/12/24` mixing, and uniform epoch planning](RLM-training/SFT/LONG_CONVERSATIONS.md)
 - [SFT loss weighting: `global-token`, `group-token`, `microbatch`, and Nov 29 follow-up](RLM-training/SFT/LOSS_WEIGHTING.md)

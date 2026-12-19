@@ -1,7 +1,9 @@
 # Inspect training data in Fedora
 
-The Dev Container runs Fedora 45 on ARM64 or AMD64 as the unprivileged `dev` user.
+The Dev Container runs Fedora 45 on ARM64 or AMD64 and opens shells as `dev`.
+The `dev` user can run any command as root inside the container with passwordless `sudo`.
 It uses the host's checkout directly, so writes to `datasets/`, `training_run/`, and source files also change the host files.
+Run Git and editors as `dev` to avoid creating root-owned files in the shared checkout.
 It requests no GPU, installs no CUDA or PyTorch, and sets no CPU or memory limits.
 
 ## Start a shell

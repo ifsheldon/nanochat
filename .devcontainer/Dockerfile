@@ -19,7 +19,7 @@ FROM registry.fedoraproject.org/fedora:45
 RUN dnf -y --setopt=install_weak_deps=False install \
         bat btop curl fd-find findutils fzf git git-lfs gzip \
         helix helix-parsers helix-themes jq less \
-        openssh-clients procps-ng pv python3.10 ripgrep ruff shadow-utils \
+        openssh-clients procps-ng pv python3.10 ripgrep ruff shadow-utils sudo \
         tar tmux tree ty tzdata unzip uv wget2-wget which zsh \
         zsh-autosuggestions zsh-syntax-highlighting zstd \
     && dnf clean all
@@ -40,7 +40,9 @@ RUN --mount=from=downloads,target=/mnt/downloads \
 
 COPY .zshrc /etc/skel/.zshrc
 COPY helix/languages.toml /etc/skel/.config/helix/languages.toml
-RUN useradd --create-home --shell /usr/bin/zsh dev
+RUN useradd --create-home --shell /usr/bin/zsh dev \
+    && echo 'dev ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/dev \
+    && chmod 0440 /etc/sudoers.d/dev
 USER dev
 ENV HOME=/home/dev SHELL=/usr/bin/zsh EDITOR=hx VISUAL=hx LANG=C.UTF-8 TZ=Asia/Singapore
 ENV PATH="$HOME/.local/bin:$PATH"
